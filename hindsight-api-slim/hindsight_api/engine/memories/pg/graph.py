@@ -7,8 +7,9 @@ and `memory_links` (memory-to-memory temporal/semantic/causal edges).
 Two groups of callers:
 
 * **The graph view.** :func:`graph_units`, :func:`graph_entity_rows` and
-  :func:`graph_direct_links` return raw rows; the engine still owns the
-  filtering, the observation inheritance, the derived entity edges, the
+  :func:`graph_direct_links` return raw rows (an observation's entity rows
+  already inherited); the engine still owns the
+  filtering, the observation link inheritance, the derived entity edges, the
   colouring and the response assembly. These functions answer only "which
   memories", "which entity postings" and "which stored edges".
 * **The graph-maintenance job.** :func:`enqueue_relink_victims` and
@@ -30,14 +31,16 @@ from __future__ import annotations
 import logging
 import time
 import uuid as uuid_module
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ....config import get_config
 from ...db.base import DatabaseConnection
+from ...db_utils import acquire_with_retry
 from ...search.tags import TagGroup, TagsMatch, build_tag_filter_clause
-from ..base import EntityPrunePassResult, RelinkPassResult
+from ..base import GRAPH_MAX_EDGES, EntityPrunePassResult, RelinkPassResult
 from .links import (
     MAX_TEMPORAL_LINKS_PER_UNIT,
     _bulk_insert_links,
@@ -65,6 +68,11 @@ MAX_SEMANTIC_LINKS_PER_UNIT = 50
 # worker slot for minutes. Chosen so the typical iteration runs in well
 # under 1s.
 _DRAIN_BATCH_SIZE = 50
+
+# A claimed queue row is finished within one batch, well under a second; a claim
+# this old belongs to a batch that failed or a worker that died mid-batch, so the
+# row is claimable again. A failed batch is retried no sooner than this.
+_CLAIM_STALE_AFTER = timedelta(minutes=10)
 
 # Defensive guard against runaway relink loops — at _DRAIN_BATCH_SIZE units per
 # iteration that's 500k targets, far beyond any realistic single-bank backlog.
@@ -100,10 +108,6 @@ _PRUNE_BATCH_MAX_RETRIES = 3
 # 1000-element IN-list limit (ops_oracle expands ``= ANY(...)`` into a literal
 # list), which a bulk delete would otherwise blow straight through.
 _ENQUEUE_LOOKUP_CHUNK = 500
-
-# Cap at 10k edges — the UI can't usefully render more, and uncapped queries
-# on highly-connected graphs (e.g. 1000 nodes with 500k+ edges) are too slow.
-_GRAPH_MAX_EDGES = 10000
 
 # Columns the graph view renders: nodes take id/text/date/context/entities,
 # the table rows take the rest, and `source_memory_ids` is what lets the caller
@@ -266,9 +270,10 @@ async def graph_entity_rows(
 ) -> list[dict[str, Any]]:
     """``(unit_id, entity_id, canonical_name)`` rows for the graph view's entity edges.
 
-    Direct `unit_entities` postings only. An observation's entities are inherited
-    from its source memories by the caller, which is why the ids it passes here
-    are the visible units *plus* their source memories.
+    Direct `unit_entities` postings, and for an observation without any, the ones it
+    inherits from its sources in scope (:func:`_entity_rows_for_units_sql`, #7380). The
+    engine used to do that inheritance itself from the sources' direct rows, which can't
+    tell an in-scope source from a private one.
 
     Scoped by unit id rather than by bank: the ids already came from a
     bank-scoped :func:`graph_units`, and `unit_entities` carries no bank column.
@@ -277,13 +282,7 @@ async def graph_entity_rows(
         return []
 
     rows = await conn.fetch(
-        f"""
-        SELECT ue.unit_id, e.id AS entity_id, e.canonical_name
-        FROM {fq_table("unit_entities")} ue
-        JOIN {fq_table("entities")} e ON ue.entity_id = e.id
-        WHERE ue.unit_id = ANY($1::uuid[])
-        ORDER BY ue.unit_id
-        """,
+        _entity_rows_for_units_sql(fq_table, _ops_for(conn), unit_ids_placeholder=1) + " ORDER BY unit_id",
         _as_uuids(unit_ids),
     )
     return [dict(row) for row in rows]
@@ -323,7 +322,7 @@ async def graph_direct_links(
         LIMIT $2
         """,
         _as_uuids(unit_ids),
-        _GRAPH_MAX_EDGES,
+        GRAPH_MAX_EDGES,
     )
     return [dict(row) for row in rows]
 
@@ -382,6 +381,43 @@ async def entity_memory_counts(
     return {str(row["entity_id"]): int(row["n"]) for row in rows}
 
 
+def source_in_observation_scope_sql(ops: Any, obs: str, src: str) -> str:
+    """A predicate: source memory ``src`` lies inside observation ``obs``'s scope (#7380).
+
+    An observation is labelled with the entities of its sources (it has none of its own),
+    but only of the sources inside its scope: those whose tag set contains the
+    observation's or is contained by it. Those are the two ways consolidation routes a
+    fact into an observation on its own:
+
+    * the default pass updates observations carrying every tag of the fact
+      (``all_strict``; an untagged fact matches any), so the source's tags are a subset;
+    * ``per_tag``, ``all_combinations``, ``shared`` and glob scopes build the scope from
+      the fact's own tags, so the source's tags are a superset.
+
+    Neither loses an entity. What fails both is a fact sent by an explicit scope list to
+    an audience it carries no tag of — ``audience:private`` facts consolidated into
+    ``audience:company``. The observation text is written for that audience, and its
+    labels must not name what only the private fact said, or the name shows up in the
+    company scope's tree, recall entities, memory view and entity list.
+
+    Not a text match on the observation (#7380's first proposal): that dropped real
+    entities the text names by a nickname or a pronoun.
+
+    ``obs`` and ``src`` are ``memory_units`` aliases. Oracle stores tags as a JSON array.
+    """
+    if ops.uses_observation_sources_table:
+
+        def every_tag_of(a: str, b: str) -> str:
+            """No tag of ``a`` missing from ``b``."""
+            return (
+                f"NOT EXISTS (SELECT 1 FROM JSON_TABLE({a}.tags, '$[*]' COLUMNS (tag VARCHAR2(256) PATH '$')) tag_rows "
+                f"WHERE NOT JSON_EXISTS({b}.tags, '$[*]?(@ == $t)' PASSING tag_rows.tag AS \"t\"))"
+            )
+
+        return f"({every_tag_of(obs, src)} OR {every_tag_of(src, obs)})"
+    return f"({src}.tags @> {obs}.tags OR {src}.tags <@ {obs}.tags)"
+
+
 def _entity_rows_for_units_sql(
     fq_table: Callable[[str], str],
     ops: Any,
@@ -396,7 +432,8 @@ def _entity_rows_for_units_sql(
     ``observation_sources`` junction on Oracle). When an observation has
     no direct entity rows the SELECT inherits its source memories'
     entities, so the result is the same set callers would get from
-    ``get_memory_unit``.
+    ``get_memory_unit``. It inherits only from sources inside the
+    observation's scope — see :func:`source_in_observation_scope_sql`.
 
     ``unit_ids_placeholder`` is the 1-based parameter index that holds the
     ``uuid[]`` of unit IDs. The placeholder is referenced twice — both
@@ -419,9 +456,12 @@ def _entity_rows_for_units_sql(
         inherited = (
             f"SELECT os.observation_id AS unit_id, e.id AS entity_id, e.canonical_name "
             f"FROM {os_t} os "
+            f"JOIN {mu} obs ON obs.id = os.observation_id "
+            f"JOIN {mu} src ON src.id = os.source_id "
             f"JOIN {ue} src_ue ON src_ue.unit_id = os.source_id "
             f"JOIN {ents} e ON e.id = src_ue.entity_id "
             f"WHERE os.observation_id = ANY(${p}::uuid[]) "
+            f"AND {source_in_observation_scope_sql(ops, 'obs', 'src')} "
             f"AND NOT EXISTS (SELECT 1 FROM {ue} d WHERE d.unit_id = os.observation_id)"
         )
     else:
@@ -429,11 +469,13 @@ def _entity_rows_for_units_sql(
             f"SELECT obs.id AS unit_id, e.id AS entity_id, e.canonical_name "
             f"FROM {mu} obs "
             f"CROSS JOIN LATERAL unnest(obs.source_memory_ids) AS src_id "
+            f"JOIN {mu} src ON src.id = src_id "
             f"JOIN {ue} src_ue ON src_ue.unit_id = src_id "
             f"JOIN {ents} e ON e.id = src_ue.entity_id "
             f"WHERE obs.id = ANY(${p}::uuid[]) "
             f"AND obs.fact_type = 'observation' "
             f"AND obs.source_memory_ids IS NOT NULL "
+            f"AND {source_in_observation_scope_sql(ops, 'obs', 'src')} "
             f"AND NOT EXISTS (SELECT 1 FROM {ue} d WHERE d.unit_id = obs.id)"
         )
 
@@ -495,11 +537,15 @@ async def entity_map_for_units(
         _as_uuids(unit_ids),
     )
     by_unit: dict[str, list[dict[str, str]]] = {}
+    # A set per unit, not a scan of its bucket per row: an observation inheriting hundreds of
+    # entities made the scan quadratic, on the event loop (#7029).
+    seen: set[tuple[str, str]] = set()
     for row in rows:
         unit_key = str(row["unit_id"])
         entity_id = str(row["entity_id"])
         bucket = by_unit.setdefault(unit_key, [])
-        if not any(existing["entity_id"] == entity_id for existing in bucket):
+        if (unit_key, entity_id) not in seen:
+            seen.add((unit_key, entity_id))
             bucket.append({"entity_id": entity_id, "canonical_name": row["canonical_name"]})
     return by_unit
 
@@ -547,6 +593,32 @@ async def resolve_entity_names(
 # --------------------------------------------------------------- maintenance
 
 
+async def enqueue_graph_maintenance_at_commit(
+    conn: DatabaseConnection,
+    fq_table: Callable[[str], str],
+    bank_id: str,
+    unit_ids: Iterable[Any],
+) -> None:
+    """Queue ``unit_ids`` for relinking as the last statement of the caller's transaction.
+
+    The queue insert locks every already-queued row it touches (#3034), and those
+    locks last until commit. Run early in a retain or an edit, they made every other
+    writer of the same bank wait out that whole transaction (#6417). Held back to
+    commit time they last milliseconds, and the #3034 guarantee still holds: a
+    worker that claimed the row earlier loses the claim to this insert, so its
+    finishing delete leaves the row queued for a pass over the committed state.
+    """
+    table = fq_table("graph_maintenance_queue")
+
+    async def _flush(c: DatabaseConnection, ids: list[Any]) -> None:
+        await _ops_for(c).enqueue_graph_maintenance(c, table, bank_id, ids)
+
+    if isinstance(conn, DatabaseConnection):
+        await conn.add_before_commit(f"graph_maintenance:{table}:{bank_id}", unit_ids, _flush)
+    else:  # a bare driver connection (pool-level callers) has no commit hook
+        await _flush(conn, sorted(set(unit_ids)))
+
+
 async def enqueue_relink_victims(
     *,
     conn: DatabaseConnection,
@@ -580,7 +652,6 @@ async def enqueue_relink_victims(
     if not affected_unit_ids:
         return 0
 
-    ops = _ops_for(conn)
     affected_uuids = _as_uuids(affected_unit_ids)
     affected_str_set = {str(uid) for uid in affected_uuids}
 
@@ -607,12 +678,7 @@ async def enqueue_relink_victims(
     if not victim_ids:
         return 0
 
-    await ops.enqueue_graph_maintenance(
-        conn,
-        fq_table("graph_maintenance_queue"),
-        bank_id,
-        list(victim_ids),
-    )
+    await enqueue_graph_maintenance_at_commit(conn, fq_table, bank_id, victim_ids)
 
     logger.debug(
         f"[GRAPH_MAINT] Enqueued {len(victim_ids)} relink victims in "
@@ -669,20 +735,22 @@ async def relink_pass(
             drained = False
             break
 
-        from ...memory_engine import acquire_with_retry
-
+        queue = fq_table("graph_maintenance_queue")
+        claimed_at = datetime.now(UTC)
         async with acquire_with_retry(backend) as conn:
+            # Claim and relink in separate transactions (#6417): the claim's row
+            # locks last milliseconds, so writers re-queuing these units never wait
+            # out a relink, and the relink holds no queue lock until its final
+            # delete — a writer it waits on can always reach its own commit.
             async with conn.transaction():
                 unit_ids = await ops.claim_graph_maintenance_batch(
-                    conn,
-                    fq_table("graph_maintenance_queue"),
-                    bank_id,
-                    _DRAIN_BATCH_SIZE,
+                    conn, queue, bank_id, _DRAIN_BATCH_SIZE, claimed_at, claimed_at - _CLAIM_STALE_AFTER
                 )
-                if not unit_ids:
-                    break
-
+            if not unit_ids:
+                break
+            async with conn.transaction():
                 links_added += await _relink_batch(conn, fq_table, bank_id, unit_ids, ops, backend)
+                await ops.finish_graph_maintenance_batch(conn, queue, bank_id, unit_ids, claimed_at)
 
         units_processed += len(unit_ids)
         iterations += 1
@@ -794,8 +862,6 @@ async def _relink_batch(
         if counts.get((r["id"], "semantic"), 0) < MAX_SEMANTIC_LINKS_PER_UNIT and r["embedding"] is not None
     ]
     if semantic_needs:
-        from ...memory_engine import acquire_with_retry
-
         seed_ids = [r["id"] for r in semantic_needs]
         seed_embs = [r["embedding"] for r in semantic_needs]
         seed_ftypes = [r["fact_type"] for r in semantic_needs]
@@ -825,7 +891,6 @@ async def _relink_batch(
         conn,
         new_links,
         bank_id=bank_id,
-        skip_exists_check=False,
         ops=ops,
     )
     return len(new_links)
@@ -868,7 +933,9 @@ async def enqueue_entity_prune_candidates(
     queue_table = fq_table("entity_maintenance_queue")
     ue_table = fq_table("unit_entities")
     entities_table = fq_table("entities")
-    unit_uuids = _as_uuids(list(affected_unit_ids))
+    # Sorted before chunking: each chunk locks its memory rows ascending, so the
+    # whole call does too and two overlapping bulk releases cannot cycle (#6229).
+    unit_uuids = sorted(_as_uuids(list(affected_unit_ids)))
 
     # Chunked because a bulk delete can hand in thousands of unit ids and the
     # lookup binds them with `= ANY(...)`, which ops_oracle expands into a
@@ -880,6 +947,7 @@ async def enqueue_entity_prune_candidates(
             queue_table,
             entities_table,
             ue_table,
+            fq_table("memory_units"),
             bank_id,
             unit_uuids[start : start + _ENQUEUE_LOOKUP_CHUNK],
         )
@@ -940,7 +1008,6 @@ async def entity_prune_pass(
         deadline stopped the drain with rows still queued.
     """
     from ...db_utils import retry_with_backoff
-    from ...memory_engine import acquire_with_retry
 
     examined = 0
     orphans_pruned = 0

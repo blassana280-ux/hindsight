@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HOOK_HARNESSES, type HookHarnessName } from "./hook-lifecycle";
 import { DEFAULT_REFLECT_TIMEOUT_MS } from "../core/config";
@@ -52,6 +55,17 @@ describe("HOOK_HARNESSES lifecycle contract", () => {
    * Asserted over the whole family rather than for Dcode alone: the next harness to surface this
    * field is by definition the one with no test of its own.
    */
+  it("hands Codex's Stop reply to the live session only, never to the write-back", () => {
+    const parsed = HOOK_HARNESSES.codex.retain.parse({
+      session_id: "s",
+      transcript_path: "/t",
+      cwd: "/c",
+      last_assistant_message: "done",
+    });
+    expect(parsed.lastAssistantMessage).toBeUndefined();
+    expect(parsed.reply).toBe("done");
+  });
+
   it("makes every harness that reads a Stop-event reply declare how to decode it", () => {
     const probe = {
       session_id: "s",
@@ -59,15 +73,44 @@ describe("HOOK_HARNESSES lifecycle contract", () => {
       cwd: "/c",
       last_assistant_message: "[{'type': 'text', 'text': 'hi'}]",
     };
+    // Claude Code sends the reply's text, never a serialized block list.
+    const plainText = new Set<string>(["claude-code"]);
     for (const harness of HOOK_HARNESS_NAMES) {
       const spec = HOOK_HARNESSES[harness].retain;
-      if (spec.parse(probe).lastAssistantMessage === undefined) continue;
+      if (spec.parse(probe).lastAssistantMessage === undefined || plainText.has(harness)) continue;
       expect(
         spec.readLastMessage,
         `${harness} reads last_assistant_message but never decodes it`
       ).toBeDefined();
       // And the decoder must actually reduce a block list to its text, not pass the repr through.
       expect(spec.readLastMessage!(probe.last_assistant_message)).toBe("hi");
+    }
+  });
+
+  // The @genie/agent-cli engine pastes a hook's raw stdout into the model's context whenever
+  // additionalContext is absent, and its SessionStart payload carries no cwd.
+  it("keeps WorkBuddy/CodeBuddy hook JSON out of the model context and finds the project dir", () => {
+    const original = process.env.CODEBUDDY_PROJECT_DIR;
+    try {
+      process.env.CODEBUDDY_PROJECT_DIR = "/w/repo";
+      for (const harness of ["workbuddy", "codebuddy"] as const) {
+        const spec = HOOK_HARNESSES[harness];
+        expect(spec.sessionStart.emit({ systemMessage: "banner" })).toEqual({
+          systemMessage: "banner",
+          hookSpecificOutput: { hookEventName: "SessionStart" },
+          suppressOutput: true,
+        });
+        expect(spec.prompt.emit("ctx", "notice")).toEqual({
+          systemMessage: "notice",
+          hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "ctx" },
+          suppressOutput: true,
+        });
+        expect(spec.sessionStart.parse({ session_id: "s1" }).cwd).toBe("/w/repo");
+        expect(spec.sessionStart.parse({ session_id: "s1", cwd: "/given" }).cwd).toBe("/given");
+      }
+    } finally {
+      if (original === undefined) delete process.env.CODEBUDDY_PROJECT_DIR;
+      else process.env.CODEBUDDY_PROJECT_DIR = original;
     }
   });
 
@@ -105,7 +148,7 @@ describe("HOOK_HARNESSES lifecycle contract", () => {
       stop: { event: "Stop", entry: "antigravity-stop-hook.js", timeout: 30 },
     });
     expect(antigravity.prompt.emit("context")).toEqual({
-      injectSteps: [{ ephemeralMessage: "context" }],
+      injectSteps: [{ systemMessage: { systemMessage: "context" } }],
     });
 
     const copilot = HOOK_HARNESSES["copilot-cli"];
@@ -161,6 +204,16 @@ describe("HOOK_HARNESSES lifecycle contract", () => {
       cwd: "/repo",
       lastAssistantMessage: "done",
     });
+
+    // Stop can fire before the final reply is flushed to the transcript (#5790).
+    expect(
+      HOOK_HARNESSES["claude-code"].retain.parse({
+        session_id: "s1",
+        transcript_path: "/tmp/s1.jsonl",
+        cwd: "/repo",
+        last_assistant_message: "done",
+      }).lastAssistantMessage
+    ).toBe("done");
 
     const droid = HOOK_HARNESSES["factory-droid"];
     expect(droid.additionalHooks).toEqual([
@@ -315,5 +368,82 @@ describe("HOOK_HARNESSES lifecycle contract", () => {
         spec.retain.hostTimeoutSec * 1000
       );
     }
+  });
+});
+
+describe("color (#6502)", () => {
+  it("only Claude Code, which paints color codes, gets them", () => {
+    for (const [name, spec] of Object.entries(HOOK_HARNESSES)) {
+      const want = name === "claude-code";
+      expect(spec.prompt.color === true, `${name} prompt`).toBe(want);
+      expect(spec.sessionStart.color === true, `${name} sessionStart`).toBe(want);
+    }
+  });
+});
+
+const rec = (type: string, content = "") => JSON.stringify({ type, content });
+const ask = (text: string) => rec("USER_INPUT", `<USER_REQUEST>\n${text}\n</USER_REQUEST>`);
+
+describe("antigravity PreInvocation prompt (#6944)", () => {
+  // The record order agy 1.5.18 writes, read at each PreInvocation: the mid-turn follow-up lands
+  // AFTER the hook that follows it, and tool records already sit behind it at the next one.
+  it("recalls the opening prompt once and a mid-turn follow-up once, never a tool step", () => {
+    const root = mkdtempSync(join(tmpdir(), "hs-antigravity-prompt-"));
+    const file = join(root, "transcript.jsonl");
+    const parse = HOOK_HARNESSES["antigravity-cli"].prompt.parse;
+    const ev = {
+      transcriptPath: file,
+      conversationId: `test-6944-${process.pid}-${Date.now()}`,
+      workspacePaths: [root],
+    };
+    const steps: string[][] = [
+      [ask("Run sleep 40")],
+      [
+        ask("Run sleep 40"),
+        rec("SYSTEM_MESSAGE", "s"),
+        rec("PLANNER_RESPONSE"),
+        rec("GENERIC", "running"),
+      ],
+      [
+        ask("Run sleep 40"),
+        rec("SYSTEM_MESSAGE", "s"),
+        rec("PLANNER_RESPONSE"),
+        rec("GENERIC", "running"),
+        ask("Also: what is the team mascot?"),
+        rec("PLANNER_RESPONSE"),
+        rec("GENERIC", "done"),
+      ],
+      [
+        ask("Run sleep 40"),
+        rec("SYSTEM_MESSAGE", "s"),
+        rec("PLANNER_RESPONSE"),
+        rec("GENERIC", "running"),
+        ask("Also: what is the team mascot?"),
+        rec("PLANNER_RESPONSE"),
+        rec("GENERIC", "done"),
+        rec("PLANNER_RESPONSE"),
+        rec("GENERIC", "more"),
+      ],
+    ];
+    const prompts = steps.map((lines) => {
+      writeFileSync(file, lines.join("\n"));
+      return parse(ev).prompt;
+    });
+    // An event with no workspace is dropped by runHook, so it must not claim the message either.
+    writeFileSync(file, ask("Run sleep 40"));
+    const noWorkspace = { ...ev, conversationId: `${ev.conversationId}-nows`, workspacePaths: [] };
+    expect(parse(noWorkspace).prompt).toBeUndefined();
+    expect(parse({ ...noWorkspace, workspacePaths: [root] }).prompt).toBe("Run sleep 40");
+
+    rmSync(root, { recursive: true, force: true });
+    for (const id of [ev.conversationId, noWorkspace.conversationId]) {
+      rmSync(join(tmpdir(), "hindsight-antigravity-cli", `${id}.recalled`), { force: true });
+    }
+    expect(prompts).toEqual([
+      "Run sleep 40",
+      undefined,
+      "Also: what is the team mascot?",
+      undefined,
+    ]);
   });
 });

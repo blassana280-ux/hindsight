@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
 import pytest
 
+from hindsight_api.engine.llm_interface import OutputTooLongError
 from hindsight_api.engine.reflect.delta_ops import (
     AddSectionOp,
     AppendBlockOp,
-    DeltaOperationsInvalidError,
     DeltaOperationList,
+    DeltaOperationsInvalidError,
     ReplaceSectionBlocksOp,
     apply_operations,
     parse_delta_operation_list,
     request_delta_operations,
 )
-from hindsight_api.engine.response_models import LLMCallResult
 from hindsight_api.engine.reflect.structured_doc import Block, Section, StructuredDocument
+from hindsight_api.engine.response_models import LLMCallResult
 
 
 def test_parse_delta_operation_list_trailing_brackets():
@@ -183,8 +187,13 @@ def test_blocks_coercion_does_not_touch_non_block_text_fields():
         parse_delta_operation_list(raw)
 
 
-def test_parse_delta_operation_list_empty():
-    assert parse_delta_operation_list("").operations == []
+@pytest.mark.parametrize("raw", [None, "", "   \n", {}, "{}"])
+def test_parse_delta_operation_list_blank_reply_is_refused(raw):
+    """#7453: a reply with no operations array decided nothing. Taking it as zero
+    ops let the refresh advance its watermark past facts nobody read; refusing it
+    sends it to the fallback model and the re-ask instead."""
+    with pytest.raises(ValueError):
+        parse_delta_operation_list(raw)
 
 
 def test_parse_delta_operation_list_empty_operations_is_noop():
@@ -246,15 +255,50 @@ def test_parse_delta_operation_list_top_level_array_all_invalid_raises():
 
 
 class _ScriptedLLM:
-    """An LLM that returns canned replies in order and records what it was sent."""
+    """An LLM that returns canned replies in order and records what it was sent.
 
-    def __init__(self, *replies: str) -> None:
+    ``replies`` is typed ``Any`` because a provider does not always hand back
+    text: when the call set a ``response_format`` the OpenAI-compatible providers
+    parse the body and return the object — a dict under ``skip_validation``, the
+    validated model otherwise. ``request_delta_operations`` sets ``skip_validation=True``
+    on every call, so a dict is what a real reply looks like here, and
+    every double in this file that returned text is what hid #4965.
+    """
+
+    def __init__(self, *replies: Any) -> None:
         self._replies = list(replies)
         self.calls: list[list[dict]] = []
+        self.kwargs: list[dict] = []
 
     async def call(self, *, messages, scope, **kwargs):
         self.calls.append(messages)
-        return LLMCallResult(content=self._replies[len(self.calls) - 1])
+        self.kwargs.append(kwargs)
+        reply = self._replies[len(self.calls) - 1]
+        if isinstance(reply, Exception):
+            raise reply
+        return LLMCallResult(content=reply)
+
+
+class _RequestBodyRefused(Exception):
+    """What a provider returns when the request body fails its own type check (HTTP 422)."""
+
+
+class _StrictBodyLLM(_ScriptedLLM):
+    """A provider that type-checks the request body, the way DeepSeek does.
+
+    ``messages[N].content`` is typed as a string or a list of content blocks, so a
+    replayed parsed object is refused outright. That refusal is unrecoverable
+    here: it is the *second* call, so the caller's own retry ladder only repeats
+    it (#4965).
+    """
+
+    async def call(self, *, messages, scope, **kwargs):
+        for index, message in enumerate(messages):
+            if not isinstance(message.get("content"), (str, list)):
+                raise _RequestBodyRefused(
+                    f"messages[{index}]: content should be a string or a list",
+                )
+        return await super().call(messages=messages, scope=scope, **kwargs)
 
 
 _GOOD = '{"operations": [{"op": "append_block", "section_id": "s", "text": "ok"}]}'
@@ -266,6 +310,21 @@ async def test_request_delta_operations_returns_a_clean_reply_in_one_call():
     op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
     assert len(op_list.operations) == 1
     assert len(llm.calls) == 1
+
+
+async def test_request_delta_operations_sends_the_schema_on_every_ask():
+    """A caller that names no schema still gets one — the retraction pass did not (#6569).
+
+    Without it a provider with native grammar decoding (Ollama) runs unconstrained and
+    returns off-schema ops; the retry must carry it too.
+    """
+    llm = _ScriptedLLM(_STRAY, _GOOD)
+    await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(llm.kwargs) == 2
+    for kwargs in llm.kwargs:
+        assert kwargs["response_format"] is DeltaOperationList
+        assert kwargs["skip_validation"] is True
+        assert "strict_schema" in kwargs
 
 
 async def test_request_delta_operations_asks_again_with_the_errors():
@@ -307,9 +366,47 @@ async def test_request_delta_operations_retries_unparseable_json_too():
     assert len(llm.calls) == 2
 
 
+@pytest.mark.parametrize("blank", [None, "   ", {}])
+async def test_request_delta_operations_asks_again_after_a_blank_reply(blank):
+    """#7453: a blank reply gets the second chance a bad one does, for the edit and
+    the retraction pass alike; a re-ask that comes back blank too is a failure."""
+    llm = _ScriptedLLM(blank, _GOOD)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(op_list.operations) == 1
+    assert len(llm.calls) == 2
+
+    llm = _ScriptedLLM(blank, blank)
+    with pytest.raises(ValueError):
+        await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(llm.calls) == 2
+
+
 _DOC = StructuredDocument(sections=[Section(id="prefs", heading="Preferences", blocks=[Block(id="b1", text="x")])])
 _UNKNOWN_SECTION = '{"operations": [{"op": "append_block", "section_id": "gone", "text": "ok"}]}'
 _KNOWN_SECTION = '{"operations": [{"op": "append_block", "section_id": "prefs", "text": "ok"}]}'
+
+
+async def test_request_delta_operations_asks_again_when_an_op_spills_beside_the_array():
+    """An operation written as top-level keys next to ``operations`` used to be dropped silently.
+
+    Now the reply is refused and the retry names the stray keys, so the model can
+    put the operation back inside the array.
+    """
+    spilled = json.dumps(
+        {
+            "operations": [{"op": "append_block", "section_id": "s", "text": "kept"}],
+            "op": "append_block",
+            "section_id": "s",
+            "text": "dropped",
+        }
+    )
+    with pytest.raises(ValueError, match="beside operations"):
+        parse_delta_operation_list(spilled)
+    llm = _ScriptedLLM(spilled, _GOOD)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(op_list.operations) == 1
+    assert len(llm.calls) == 2
+    assert "['op', 'section_id', 'text']" in llm.calls[1][3]["content"]
 
 
 async def test_request_delta_operations_asks_again_when_no_op_reaches_the_document():
@@ -390,3 +487,147 @@ async def test_request_delta_operations_does_not_retry_an_op_skipped_for_its_con
     llm = _ScriptedLLM(empty_text)
     await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test", document=_DOC_TWO_BLOCKS)
     assert len(llm.calls) == 1
+
+
+# The retry, against a reply that arrives parsed (#4965) ------------------------
+
+# The same two replies the string-based tests above use, as the provider hands
+# them over: the first refused, the second repaired.
+_REFUSED_PARSED = json.loads(_STRAY)
+_REPAIRED_PARSED = json.loads(_GOOD)
+
+
+async def test_request_delta_operations_replays_a_parsed_reply_as_text():
+    """A provider hands the retry a parsed reply, not the text the model wrote, so
+    replaying it verbatim put a dict into a field every strict body validator types
+    as a string (#4965). It has to be quoted back as text — and as the same JSON,
+    so the model still reads the document it wrote."""
+    llm = _ScriptedLLM(_REFUSED_PARSED, _REPAIRED_PARSED)
+    await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+
+    assert len(llm.calls) == 2
+    replayed = llm.calls[1][2]
+    assert replayed["role"] == "assistant"
+    assert isinstance(replayed["content"], str)
+    # JSON rather than a repr: ``str(dict)`` also clears the body check, but
+    # quotes a different document from the one the model sent.
+    assert json.loads(replayed["content"]) == _REFUSED_PARSED
+
+
+async def test_request_delta_operations_delivers_the_retry_to_a_strict_provider():
+    """The refusal the retry exists to answer must not cost the retry itself.
+
+    DeepSeek type-checks the body and 422s a replayed object; the caller's retry
+    ladder then re-sends that identical body four times and the delta is dropped
+    under a refresh that reports success (#4965).
+    """
+    llm = _StrictBodyLLM(_REFUSED_PARSED, _REPAIRED_PARSED)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+
+    assert len(llm.calls) == 2
+    assert op_list.operations[0].section_id == "s"
+
+
+async def test_request_delta_operations_replays_a_validated_reply_as_text():
+    """The same hazard one type further along: a call that validates its
+    ``response_format`` gets the parsed model back rather than a dict. It reaches the
+    retry through the reference path too (#4206) — a well-formed op can still name a
+    section the document does not have."""
+    llm = _StrictBodyLLM(
+        DeltaOperationList(operations=[AppendBlockOp(section_id="gone", text="ok")]),
+        _KNOWN_SECTION,
+    )
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test", document=_DOC)
+
+    assert len(llm.calls) == 2
+    assert op_list.operations[0].section_id == "prefs"
+
+
+# A bare array that arrives parsed -------------------------------------------
+
+# The #3820 bare-array reply, as an OpenAI-compatible provider hands it over under
+# ``skip_validation``: already a list, which used to reach ``(raw or "").strip()``.
+_GOOD_ARRAY_PARSED = json.loads(_GOOD)["operations"]
+_STRAY_ARRAY_PARSED = json.loads(_STRAY)["operations"]
+
+
+def test_parse_delta_operation_list_parsed_top_level_array():
+    op_list = parse_delta_operation_list(_GOOD_ARRAY_PARSED)
+    assert len(op_list.operations) == 1
+    assert isinstance(op_list.operations[0], AppendBlockOp)
+    assert op_list.operations[0].section_id == "s"
+
+
+def test_parse_delta_operation_list_parsed_top_level_array_is_refused_the_same_way():
+    with pytest.raises(DeltaOperationsInvalidError):
+        parse_delta_operation_list(_STRAY_ARRAY_PARSED)
+
+
+def test_parse_delta_operation_list_other_parsed_types_raise_type_error():
+    """Anything that is neither text, an object nor an array is refused with an error
+    the ask-again path catches, never with an AttributeError that bypasses it."""
+    with pytest.raises(TypeError):
+        parse_delta_operation_list(42)
+
+
+async def test_request_delta_operations_asks_again_after_a_refused_parsed_array():
+    """The refused parsed array gets the one corrective retry, quoted back as JSON text."""
+    llm = _ScriptedLLM(_STRAY_ARRAY_PARSED, _GOOD_ARRAY_PARSED)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+
+    assert len(llm.calls) == 2
+    replayed = llm.calls[1][2]
+    assert replayed["role"] == "assistant"
+    assert json.loads(replayed["content"]) == _STRAY_ARRAY_PARSED
+    assert op_list.operations[0].section_id == "s"
+
+
+_GUESSED_CHAIN = (
+    '{"operations": ['
+    '{"op": "add_section", "heading": "Who\'s On Call", "blocks": ["a"], "after_section_id": "prefs"},'
+    '{"op": "add_section", "heading": "Rollback", "blocks": ["b"], "after_section_id": "whos-on-call"}]}'
+)
+_HEADING_CHAIN = (
+    '{"operations": ['
+    '{"op": "add_section", "heading": "Who\'s On Call", "blocks": ["a"], "after_section_id": "prefs"},'
+    '{"op": "add_section", "heading": "Rollback", "blocks": ["b"], "after_section_id": "Who\'s On Call"}]}'
+)
+
+
+async def test_request_delta_operations_tells_a_guessed_new_section_id_to_use_the_heading():
+    """#6583: a section the reply adds is not in the listed sections, so the retry has to
+    say to place after it by heading — otherwise the model guesses the same id again."""
+    llm = _ScriptedLLM(_GUESSED_CHAIN, _HEADING_CHAIN)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test", document=_DOC)
+    assert len(llm.calls) == 2
+    assert "its heading exactly as you wrote it" in llm.calls[1][3]["content"]
+    outcome = apply_operations(_DOC, op_list.operations)
+    assert not outcome.skipped
+    assert [s.heading for s in outcome.document.sections] == ["Preferences", "Who's On Call", "Rollback"]
+
+
+_RUNAWAY = OutputTooLongError("reply hit the output cap")
+
+
+async def test_request_delta_operations_samples_once_more_when_a_reply_runs_to_the_cap():
+    """A repetition loop to the cap is a sampling accident (#6265): the same request, once more, comes back whole."""
+    llm = _ScriptedLLM(_RUNAWAY, _GOOD)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(op_list.operations) == 1
+    assert llm.calls[0] == llm.calls[1]
+
+
+async def test_request_delta_operations_resamples_the_correction_turn_too():
+    llm = _ScriptedLLM(_STRAY, _RUNAWAY, _GOOD)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(op_list.operations) == 1
+    assert len(llm.calls) == 3
+    # The resample re-sends the correction turn as it was, not a third, different ask.
+    assert llm.calls[1] == llm.calls[2]
+
+
+async def test_request_delta_operations_raises_when_the_resample_runs_away_too():
+    llm = _ScriptedLLM(_RUNAWAY, _RUNAWAY)
+    with pytest.raises(OutputTooLongError):
+        await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(llm.calls) == 2

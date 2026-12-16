@@ -7,7 +7,7 @@ identical, model-agnostic truncation before any backend's `encode()` runs.
 Config is exposed as the generic `HINDSIGHT_API_EMBEDDINGS_MAX_INPUT_TOKENS`, with the
 old LiteLLM-SDK-specific `HINDSIGHT_API_EMBEDDINGS_LITELLM_SDK_MAX_INPUT_TOKENS` kept as
 a deprecated alias for backward compatibility. It defaults to 8192 — the input limit of
-essentially every remote embedding model — because leaving it off let a knowledge page
+essentially every remote embedding model — because leaving it off let a page
 sized to its own 8192-token generation budget fail its refresh permanently (#4165); 0
 opts out.
 """
@@ -160,7 +160,7 @@ class TestFinalPayloadFitsTheCap:
         assert count_tokens(backend.received[0]) <= 50
 
     async def test_page_name_plus_content_fits(self):
-        """#4165: a knowledge page embeds `f"{name} {content}"`. Content sized to the
+        """#4165: a page embeds `f"{name} {content}"`. Content sized to the
         cap plus the name used to arrive exactly one token over."""
         backend = _FakeBackend()
         content = "consolidated " * 9000
@@ -172,3 +172,31 @@ class TestFinalPayloadFitsTheCap:
             await embedding_utils.generate_embeddings_batch(backend, [f"User working preferences {content}"])
 
         assert count_tokens(backend.received[0]) <= 8192
+
+
+@pytest.mark.asyncio
+async def test_backend_tokenizer_encoding_counts_the_cap(monkeypatch):
+    """A backend that declares its model's vocabulary is counted with *that* one.
+
+    #5234: the default o200k_base count is a few tokens short of cl100k_base on English
+    markdown, so an input cut to exactly 8192 o200k tokens is still over OpenAI's limit
+    and the request 400s. The cap must be counted with the model's own tokenizer.
+    """
+    text = "The quick brown fox jumps over the lazy dog. " * 4000
+    backend = _FakeBackend()
+    backend.tokenizer_encoding = "cl100k_base"
+
+    with _patch_cap(8192):
+        await embedding_utils.generate_embeddings_batch(backend, [text])
+
+    assert count_tokens(backend.received[0], "cl100k_base") <= 8192
+    # ...and the configured encoding alone would not have guaranteed that.
+    assert count_tokens(text, "o200k_base") > 8192
+
+
+def test_openai_backend_declares_cl100k_for_openai_models():
+    from hindsight_api.engine.embeddings import OpenAIEmbeddings
+
+    assert OpenAIEmbeddings(api_key="k", model="text-embedding-3-large").tokenizer_encoding == "cl100k_base"
+    # An OpenAI-compatible server running something else: tokenizer unknown, no override.
+    assert OpenAIEmbeddings(api_key="k", model="bge-m3", base_url="http://localhost:8080").tokenizer_encoding is None

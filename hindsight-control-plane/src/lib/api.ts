@@ -5,7 +5,31 @@
 
 import { toast } from "sonner";
 import { bankApi, bankStatsApi, chunkApi, documentApi, memoryApi } from "./bank-url";
+import { SESSION_REQUIRED_HEADER } from "./auth/session";
 import { stripBasePath, withBasePath } from "./base-path";
+import { appendTagFilter, type TagFilter, type TagsMatch } from "./tag-filter-params";
+import {
+  knowledgeApi,
+  type ActivityBucket,
+  type ActivityPeriod,
+  type MediaType,
+  type DocumentStatus,
+  type KnowledgeBank,
+  type KnowledgeDocument,
+  type KnowledgeDocumentDetail,
+  type KnowledgeSearchRequest,
+  type KnowledgeSearchResponse,
+  type KnowledgeIngestResponse,
+  type KnowledgeBankConfig,
+  type KnowledgeBankConfigUpdates,
+} from "./knowledge-banks";
+import type {
+  KnowledgeBankListResponse,
+  KnowledgeDeletedResponse,
+  KnowledgeDocumentListResponse,
+  KnowledgeTagsResponse,
+  KnowledgeTimeseriesResponse,
+} from "@vectorize-io/hindsight-client";
 
 /**
  * Reduce an API error `details` value to a string safe to render in a toast.
@@ -52,6 +76,223 @@ export type RetainContentBlock =
   | { type: "image"; source: RetainAttachmentSource }
   | { type: "file"; source: RetainAttachmentSource; filename?: string };
 
+/** `GET /banks/{id}/stats/summary`: one bank's window, summed up by the server. */
+export interface StatsSummary {
+  bank_id: string;
+  start_date: string;
+  end_date: string;
+  /** Memories per UTC hour by fact type; only hours that have memories. */
+  hours: Array<{ time: string; world: number; experience: number; observation: number }>;
+  /** Every answer below is null when the bank's memory store can't give it. */
+  documents: number | null;
+  harnesses: Array<{ name: string; count: number }> | null;
+  entities: Array<{ name: string; count: number }> | null;
+  strongest_observation: { text: string; time: string; proof_count: number | null } | null;
+  first_memory: { text: string; time: string } | null;
+}
+
+/** One live conversation a client streams into a bank (see components/sessions-view.tsx). */
+/** A session's flags and how its saves are retained (`settings` on its summary). */
+export interface SessionSettings {
+  /** The conversation is saved into its document (memories are extracted from it). */
+  document: boolean;
+  /** Hindsight follows the session live and may send thoughts back to the agent. */
+  thoughts: boolean;
+  /** Turns are deleted once saved into the document. */
+  drop_saved_turns: boolean;
+  /** Tool outputs are searchable. */
+  index_tool_output: boolean;
+  tags?: string[] | null;
+  context?: string | null;
+  strategy?: string | null;
+}
+
+export type SessionVerdict = "used" | "known" | "all_clear" | "outdated";
+
+export interface SessionSummary {
+  session_id: string;
+  document_id: string;
+  settings: SessionSettings;
+  /** Turns the session has stored: the last turn's `seq`. */
+  turn_count: number;
+  message_count: number;
+  /** Moments checked against memory. */
+  checked_count: number;
+  /** Thoughts sent to the agent. */
+  thought_count: number;
+  /** The agent's answer about each thought, counted once per thought, by verdict. */
+  verdicts: Partial<Record<SessionVerdict, number>>;
+  /** Turns saved into its document so far. */
+  saved_turn_count: number;
+  /** Turns waiting for the next save. */
+  unsaved_turn_count: number;
+  /** The `seq` of the last thought the client delivered to the agent. */
+  acked_thought: number;
+  /** A live-session check is queued or running right now. */
+  checking: boolean;
+  created_at: string;
+  last_event_at: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface SessionThoughtLog {
+  seq: number;
+  /** Bank-wide number, shown as "#N" and searchable from the list. */
+  number: number;
+  text: string;
+  trigger: string;
+  /** The moment the check judged, in short. */
+  moment?: string;
+  /** The `seq` of the turn that made the moment. */
+  turn_seq?: number | null;
+  /** The `seq` of the moment's first turn: a batch of work spans `from_seq`..`turn_seq`. */
+  from_seq?: number | null;
+  memory_ids: string[];
+  source: { document_id: string; quote: string; mentioned_at: string | null } | null;
+  created_at: string;
+  /** When the agent received it; null until then. */
+  delivered_at: string | null;
+  feedback: { verdict: SessionVerdict; reason: string } | null;
+  /** How the server made the thought, step by step. */
+  trace?: SessionThoughtTrace | null;
+}
+
+interface SessionThoughtTrace {
+  /** The question reflect was asked. */
+  question: string;
+  /** Exactly what reflect was told about the work. */
+  context: string;
+  /** Reflect's searches and model calls, in order. */
+  steps: Array<{ kind: string; ms: number; detail: string }>;
+  memories: Array<{ id: string; text: string }>;
+  /** What reflect wrote, before the thought went out. */
+  answer: string;
+  quote_score?: number | null;
+  reflect_ms: number;
+}
+
+/** One moment the watcher saw, checked or not. */
+export interface SessionMomentRecord {
+  /** When it ended: the check's answer, or when the moment was set aside. */
+  at: string;
+  /** When the watcher saw the moment. */
+  seen_at?: string | null;
+  /** When its check began; null when it was never checked. */
+  started_at?: string | null;
+  /** request or work. */
+  trigger: string;
+  moment: string;
+  /** thought, silent, repeat, error, "skipped: <why>" or "not checked: <why>". */
+  outcome: string;
+  ms?: number | null;
+  thought_number?: number | null;
+  /** The `seq` of the turn that made the moment. */
+  turn_seq?: number | null;
+  /** The `seq` of the moment's first turn: a batch of work spans `from_seq`..`turn_seq`. */
+  from_seq?: number | null;
+  /** Why a `repeat` was not sent. */
+  repeat_reason?: "same_words" | "same_memories" | "own_session" | "set_aside" | "recent" | null;
+  /** The number of the thought a `repeat` repeated. */
+  repeat_of?: number | null;
+  /** What a `repeat` would have said (it is not among the thoughts). */
+  thought?: string | null;
+  /** How many steps the moment holds: 1 for a request. */
+  steps?: number | null;
+}
+
+/** One turn of a session, typed by its role. */
+interface SessionTurnBase {
+  seq: number;
+  /** The client's id for the message. */
+  id: string;
+  at: string;
+  content: string;
+}
+
+export type SessionTurn =
+  | (SessionTurnBase & { role: "user" })
+  | (SessionTurnBase & {
+      role: "assistant";
+      tool_calls?: Array<{
+        id: string;
+        type: "function";
+        function: { name: string; arguments: string | Record<string, unknown> };
+      }>;
+      /** The model call that wrote it, when the client sent it: one call can be several turns. */
+      model_call?: SessionModelCall | null;
+    })
+  | (SessionTurnBase & { role: "tool"; tool_call_id?: string; is_error?: boolean });
+
+export interface SessionModelCall {
+  id?: string | null;
+  model?: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+/** A page of a session's turns, in `seq` order. */
+export interface SessionTurnsPage {
+  items: SessionTurn[];
+  /** More turns follow in the range: read on from the last `seq` + 1. */
+  more: boolean;
+}
+
+export interface SessionSearchHit {
+  session_id: string;
+  seq: number;
+  role: "user" | "assistant" | "tool";
+  at: string;
+  snippet: string;
+  score: number;
+}
+
+export interface SessionSearchResponse {
+  hits: SessionSearchHit[];
+  more: boolean;
+}
+
+/** The flags a session can change (PATCH); the ones left out stay. */
+export interface SessionFlags {
+  document?: boolean;
+  thoughts?: boolean;
+  drop_saved_turns?: boolean;
+  index_tool_output?: boolean;
+}
+
+export interface SessionDetail extends SessionSummary {
+  /** The user's latest request. */
+  request: string;
+  /** The agent is mid-turn (messages after the last turn end). */
+  turn_open?: boolean;
+  files: Array<{ path: string; added: number; removed: number }>;
+  /** Moment outcome -> count (thought, silent, repeat, error, "skipped: host busy", ...). */
+  outcomes: Record<string, number>;
+  /** Oldest first. */
+  thoughts: SessionThoughtLog[];
+  /** The latest moments, oldest first. */
+  recent_moments: SessionMomentRecord[];
+  /** Turns ended since the last save. */
+  turns_since_save?: number;
+  /** A save comes once this many turns have ended (with `document` on). */
+  save_every_turns?: number;
+}
+
+/** What every session a list matches adds up to, not only the page. */
+export interface SessionTotals {
+  thought_count: number;
+  verdicts: Partial<Record<"used" | "known" | "all_clear" | "outdated", number>>;
+}
+
+interface SessionListResponse {
+  items: SessionSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+  totals: SessionTotals;
+}
+
 export interface WebhookHttpConfig {
   method: string;
   timeout_seconds: number;
@@ -59,7 +300,40 @@ export interface WebhookHttpConfig {
   params: Record<string, string>;
 }
 
-export interface KnowledgeNode {
+export interface ObservationTreeObservation {
+  id: string;
+  text: string;
+  proof_count: number;
+  occurred_start?: string | null;
+  occurred_end?: string | null;
+  mentioned_at?: string | null;
+  updated_at?: string | null;
+  tags: string[];
+}
+
+export interface ObservationTreeFile {
+  path: string;
+  name: string;
+  /** `index`: a folder's overview (OKF's index.md). `topic`: every observation in one topic. */
+  kind: "index" | "topic";
+  title: string;
+  observation_count: number;
+  about: string[];
+  related: string[];
+  observations: ObservationTreeObservation[];
+  content: string;
+}
+
+export interface ObservationTreeFolder {
+  path: string;
+  name: string;
+  title: string;
+  observation_count: number;
+  folders: ObservationTreeFolder[];
+  files: ObservationTreeFile[];
+}
+
+export interface PageNode {
   id: string;
   kind: "folder" | "page";
   name: string;
@@ -74,7 +348,7 @@ export interface KnowledgeNode {
   last_refresh_failed_at?: string | null;
   /** Pages only: when the page rebuilds itself and over which facts. Null on folders. */
   trigger: MentalModel["trigger"] | null;
-  children: KnowledgeNode[];
+  children: PageNode[];
 }
 
 export interface Webhook {
@@ -90,6 +364,7 @@ export interface Webhook {
 
 export interface WebhookDelivery {
   id: string;
+  event_id: string | null;
   webhook_id: string | null;
   url: string;
   event_type: string;
@@ -104,16 +379,19 @@ export interface WebhookDelivery {
   updated_at: string | null;
 }
 
-export interface AuditLogEntry {
+export interface AuditLogSummary {
   id: string;
   action: string;
   transport: string;
   bank_id: string | null;
   started_at: string | null;
   ended_at: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface AuditLogEntry extends AuditLogSummary {
   request: Record<string, unknown> | null;
   response: Record<string, unknown> | null;
-  metadata: Record<string, unknown>;
 }
 
 export interface AuditLogsResponse {
@@ -121,7 +399,7 @@ export interface AuditLogsResponse {
   total: number;
   limit: number;
   offset: number;
-  items: AuditLogEntry[];
+  items: AuditLogSummary[];
 }
 
 export interface AuditStatsBucket {
@@ -157,6 +435,8 @@ export interface LLMRequestEntry {
   thoughts_tokens: number | null;
   cached_tokens: number | null;
   total_tokens: number | null;
+  // From listLLMRequests these are only a preview ({_truncated, _original_bytes, preview}
+  // when long); getLLMRequest returns them in full.
   input: unknown | null;
   output: unknown | null;
   error: string | null;
@@ -164,12 +444,17 @@ export interface LLMRequestEntry {
   metadata: Record<string, unknown>;
 }
 
+/** Kind of model call, derived server-side from the scope (embedding_*, rerank, decision_*, else llm). */
+export type LLMCallType = "llm" | "embedding" | "rerank" | "decision";
+
 export interface LLMRequestsResponse {
   bank_id: string;
   total: number;
   limit: number;
   offset: number;
   items: LLMRequestEntry[];
+  /** Days of LLM requests the server keeps; null = kept forever. */
+  retention_days?: number | null;
 }
 
 export interface LLMRequestTokenSums {
@@ -182,11 +467,28 @@ export interface LLMRequestTokenSums {
   total: number;
 }
 
+/** Column the stats can be split by, one chart line per value. */
+export type LLMStatsSplit = "model" | "operation";
+
+/** One model's or operation's sums within a stats bucket. */
+export interface LLMRequestSeriesSums {
+  calls: number;
+  tokens: number;
+  /** Failed calls. Absent from servers that predate it. */
+  errors?: number | null;
+  /** Summed call durations. Absent from servers that predate it. */
+  duration_ms?: number | null;
+}
+
 export interface LLMRequestStatsBucket {
   time: string;
   statuses: Record<string, number>;
   total: number;
   tokens: LLMRequestTokenSums;
+  /** Summed call durations; calls overlap, so it can exceed the bucket's length. */
+  duration_ms?: number | null;
+  /** Only with split_by: sums per model or operation. */
+  series?: Record<string, LLMRequestSeriesSums> | null;
 }
 
 export interface LLMRequestStatsResponse {
@@ -195,6 +497,8 @@ export interface LLMRequestStatsResponse {
   trunc: string;
   start: string;
   buckets: LLMRequestStatsBucket[];
+  /** Days of LLM requests the server keeps; null = kept forever. */
+  retention_days?: number | null;
 }
 
 /**
@@ -211,31 +515,17 @@ export interface OperationProgress {
   detail?: Record<string, number> | null;
 }
 
-/** Tag filter for the knowledge-base tree and search (recall's tags / tags_match). */
-export interface KnowledgeTagFilter {
-  tags?: string[];
-  tags_match?: TagsMatch;
-}
+export type { TagsMatch };
+
+/** Tag filter for the page tree and search (recall's tags / tags_match). */
+export type PageTagFilter = TagFilter;
 
 /** `&tags=..&tags_match=..`, or "" when the filter is empty. */
-function knowledgeTagQuery(filter?: KnowledgeTagFilter): string {
+function pageTagQuery(filter?: PageTagFilter): string {
   const params = new URLSearchParams();
-  filter?.tags?.forEach((tag) => params.append("tags", tag));
-  if (filter?.tags_match && (filter.tags?.length || filter.tags_match === "exact"))
-    params.set("tags_match", filter.tags_match);
+  if (filter) appendTagFilter(params, filter);
   const qs = params.toString();
   return qs ? `&${qs}` : "";
-}
-
-export type TagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
-
-/** Append a tag filter; `tags_match` only travels with tags, like the dataplane expects. */
-function appendTagFilter(
-  queryParams: URLSearchParams,
-  filter: { tags?: string[]; tags_match?: TagsMatch }
-) {
-  for (const tag of filter.tags ?? []) queryParams.append("tags", tag);
-  if (filter.tags?.length && filter.tags_match) queryParams.append("tags_match", filter.tags_match);
 }
 
 // Time axes the two list endpoints can filter and order by. The chosen axis does
@@ -269,6 +559,7 @@ export interface MentalModel {
     mode?: "full" | "delta";
     refresh_after_consolidation: boolean;
     refresh_cron?: string | null;
+    full_refresh_cron?: string | null;
     min_refresh_interval_seconds?: number | null;
     fact_types?: Array<"world" | "experience" | "observation">;
     exclude_mental_models?: boolean;
@@ -290,8 +581,12 @@ export interface MentalModel {
   created_at: string;
   reflect_response?: any;
   is_stale?: boolean | null;
+  /** True when this model holds a page's content (not a standalone model). */
+  is_page?: boolean | null;
   /** When the last refresh failed. Set = automatic refreshes are paused for this model. */
   last_refresh_failed_at?: string | null;
+  /** When a refresh last ran in full mode. `trigger.full_refresh_cron` comes due against this. */
+  last_full_refreshed_at?: string | null;
 }
 
 /** How a refresh resolved full-vs-delta, and why it did not stay in delta. */
@@ -302,7 +597,8 @@ export type ModeFallbackReason =
   | "source_query_changed"
   | "structured_doc_unreadable"
   | "delta_ops_failed"
-  | "delta_ops_all_skipped";
+  | "delta_ops_all_skipped"
+  | "grounding_gone";
 
 export type RefreshOutcome =
   | "content_written"
@@ -318,6 +614,7 @@ export type RefreshFailureReason =
   | "delta_ops_all_skipped"
   | "delta_not_applied"
   | "structured_output_failed"
+  | "candidate_rejected"
   | "retrieval_failed"
   | "no_answer"
   | "unexpected_error";
@@ -420,13 +717,63 @@ export interface BankAliasesResponse {
   aliases: BankAliasEntry[];
 }
 
+export type DocumentEventKind =
+  | "retain"
+  | "append"
+  | "reprocess"
+  | "retag"
+  | "fact_edited"
+  | "fact_invalidated"
+  | "fact_restored"
+  | "fact_deleted"
+  | "observations_cleared"
+  | "consolidation";
+
+/** How many observations an event touched, and (up to 100) which. */
+export interface ObservationIdSample {
+  count: number;
+  ids: string[];
+}
+
+export interface DocumentEvent {
+  document_id: string;
+  kind: DocumentEventKind;
+  created_at: string;
+  operation_id: string | null;
+  fact_id: string | null;
+  facts_added: number;
+  facts_removed: number;
+  observations_created: ObservationIdSample;
+  observations_updated: ObservationIdSample;
+  observations_removed: ObservationIdSample;
+}
+
+interface DocumentHistoryResponse {
+  document_id: string;
+  total: number;
+  limit: number;
+  offset: number;
+  items: DocumentEvent[];
+}
+
 export class ControlPlaneClient {
   private async fetchApi<T>(
     path: string,
     options?: RequestInit,
     // Bulk callers loop over many requests and report the failures themselves; one
     // toast per failed item would bury the screen.
-    { suppressErrorToast = false }: { suppressErrorToast?: boolean } = {}
+    {
+      suppressErrorToast = false,
+      exposeUnavailable = false,
+    }: {
+      suppressErrorToast?: boolean;
+      /**
+       * Also read the reason off a 503. 5xx bodies stay hidden by default (they can
+       * carry internals); a caller opts in where a 503 is a deliberate, user-facing
+       * state, like the knowledge embedder being unreachable.
+       */
+      exposeUnavailable?: boolean;
+    } = {}
   ): Promise<T> {
     try {
       const response = await fetch(withBasePath(path), {
@@ -438,10 +785,17 @@ export class ControlPlaneClient {
       });
 
       if (!response.ok) {
-        const isClientError = response.status >= 400 && response.status < 500;
-        // Redirect to login on 401 (session expired or not authenticated)
+        const isClientError =
+          (response.status >= 400 && response.status < 500) ||
+          (exposeUnavailable && response.status === 503);
+        // Redirect to login only when the UI session itself was refused. A 401 the
+        // dataplane returned is shown as an error: a new UI key can't fix it.
         const currentPath = stripBasePath(`${window.location.pathname}${window.location.search}`);
-        if (response.status === 401 && !currentPath.startsWith("/login")) {
+        if (
+          response.status === 401 &&
+          response.headers.get(SESSION_REQUIRED_HEADER) &&
+          !currentPath.startsWith("/login")
+        ) {
           window.location.href = withBasePath(`/login?returnTo=${encodeURIComponent(currentPath)}`);
           throw new Error("Unauthorized");
         }
@@ -508,8 +862,10 @@ export class ControlPlaneClient {
 
       return response.json();
     } catch (error) {
-      // If it's not a response error (network error, etc.), show toast
-      if (!(error as any).status && !suppressErrorToast) {
+      // If it's not a response error (network error, etc.), show toast. A request
+      // the caller cancelled is not an error worth telling anyone about.
+      const aborted = (error as any)?.name === "AbortError";
+      if (!(error as any).status && !suppressErrorToast && !aborted) {
         toast.error("Network Error", {
           description: error instanceof Error ? error.message : "Failed to connect to server",
           duration: 5000,
@@ -600,6 +956,7 @@ export class ControlPlaneClient {
     query: string;
     types?: string[];
     prefer_observations?: boolean;
+    rerank?: { prune?: boolean; dedup?: boolean };
     bank_id: string;
     budget?: string;
     max_tokens?: number;
@@ -648,6 +1005,8 @@ export class ControlPlaneClient {
     response_schema?: Record<string, unknown>;
     reflect_search_observations_max_tokens?: number;
     reflect_search_observations_include_entities?: boolean;
+    abstain?: boolean;
+    reflect_search_mental_models_max_tokens?: number;
   }) {
     return this.fetchApi("/api/reflect", {
       method: "POST",
@@ -671,6 +1030,7 @@ export class ControlPlaneClient {
       document_id?: string;
       metadata?: Record<string, string>;
       entities?: Array<{ text: string; type?: string }>;
+      resolve_entities?: boolean;
       tags?: string[];
       observation_scopes?: "per_tag" | "combined" | "all_combinations" | "shared" | string[][];
       strategy?: string;
@@ -716,19 +1076,28 @@ export class ControlPlaneClient {
     );
   }
 
+  /** A bank's memories and documents between two dates, summed up by the server. */
+  async getStatsSummary(bankId: string, startDate: string, endDate: string) {
+    const query = new URLSearchParams({ start_date: startDate, end_date: endDate });
+    return this.fetchApi<StatsSummary>(bankStatsApi(bankId, `/summary?${query}`));
+  }
+
   /**
    * Get graph data
    */
-  async getGraph(params: {
-    bank_id: string;
-    type?: string;
-    limit?: number;
-    q?: string;
-    tags?: string[];
-    tags_match?: string;
-    document_id?: string;
-    chunk_id?: string;
-  }) {
+  async getGraph(
+    params: {
+      bank_id: string;
+      type?: string;
+      limit?: number;
+      q?: string;
+      tags?: string[];
+      tags_match?: string;
+      document_id?: string;
+      chunk_id?: string;
+    },
+    signal?: AbortSignal
+  ) {
     const queryParams = new URLSearchParams();
     queryParams.append("bank_id", params.bank_id);
     if (params.type) queryParams.append("type", params.type);
@@ -743,7 +1112,7 @@ export class ControlPlaneClient {
     if (params.tags_match) queryParams.append("tags_match", params.tags_match);
     if (params.document_id) queryParams.append("document_id", params.document_id);
     if (params.chunk_id) queryParams.append("chunk_id", params.chunk_id);
-    return this.fetchApi(`/api/graph?${queryParams}`);
+    return this.fetchApi(`/api/graph?${queryParams}`, { signal });
   }
 
   /**
@@ -781,8 +1150,14 @@ export class ControlPlaneClient {
         mental_model_id?: string | null;
         created_at: string;
         updated_at?: string | null;
+        /** When a worker picked it up (last attempt); null while queued and on parent batches. */
+        started_at?: string | null;
+        /** When it completed, failed or was cancelled; null while it runs. */
+        completed_at?: string | null;
         status: string;
         error_message: string | null;
+        /** How many times the worker retried this operation after a failure. */
+        retry_count?: number | null;
         /** For a pending operation, a value in the future means the worker is
          *  holding it back until then — a mental-model refresh waiting out
          *  min_refresh_interval_seconds, or an extension deferring the task. */
@@ -858,6 +1233,13 @@ export class ControlPlaneClient {
     }>(`/api/entities?${queryParams}`);
   }
 
+  /** The bank's observations as a tree of topic folders (experimental, no LLM). */
+  async getObservationTree(bankId: string, filter?: TagFilter, signal?: AbortSignal) {
+    const params = new URLSearchParams({ bank_id: bankId });
+    if (filter) appendTagFilter(params, filter);
+    return this.fetchApi<ObservationTreeFolder>(`/api/observations/tree?${params}`, { signal });
+  }
+
   /**
    * Get entity co-occurrence graph
    */
@@ -896,18 +1278,18 @@ export class ControlPlaneClient {
   }
 
   /**
-   * Get the knowledge base as a nested folder/page tree.
+   * Get the pages as a nested folder/page tree.
    */
-  async getKnowledgeTree(bankId: string, filter?: KnowledgeTagFilter) {
-    return this.fetchApi<{ roots: KnowledgeNode[] }>(
-      `/api/knowledge-base/tree?bank_id=${encodeURIComponent(bankId)}${knowledgeTagQuery(filter)}`
+  async getPageTree(bankId: string, filter?: PageTagFilter) {
+    return this.fetchApi<{ roots: PageNode[] }>(
+      `/api/pages/tree?bank_id=${encodeURIComponent(bankId)}${pageTagQuery(filter)}`
     );
   }
 
   /**
-   * Hybrid search (BM25 + vector) across a bank's knowledge pages.
+   * Hybrid search (BM25 + vector) across a bank's pages.
    */
-  async searchKnowledgePages(bankId: string, q: string, limit = 10, filter?: KnowledgeTagFilter) {
+  async searchPages(bankId: string, q: string, limit = 10, filter?: PageTagFilter) {
     return this.fetchApi<{
       results: Array<{
         id: string;
@@ -919,14 +1301,14 @@ export class ControlPlaneClient {
       }>;
       total: number;
     }>(
-      `/api/knowledge-base/search?bank_id=${encodeURIComponent(bankId)}&q=${encodeURIComponent(q)}&limit=${limit}${knowledgeTagQuery(filter)}`
+      `/api/pages/search?bank_id=${encodeURIComponent(bankId)}&q=${encodeURIComponent(q)}&limit=${limit}${pageTagQuery(filter)}`
     );
   }
 
   /**
-   * Get a single knowledge page rendered as a markdown document.
+   * Get a single page rendered as a markdown document.
    */
-  async getKnowledgePage(bankId: string, pageId: string) {
+  async getPage(bankId: string, pageId: string) {
     return this.fetchApi<{
       id: string;
       name: string;
@@ -936,25 +1318,23 @@ export class ControlPlaneClient {
       timestamp: string | null;
       body: string | null;
       markdown: string;
-    }>(
-      `/api/knowledge-base/pages/${encodeURIComponent(pageId)}?bank_id=${encodeURIComponent(bankId)}`
-    );
+    }>(`/api/pages/${encodeURIComponent(pageId)}?bank_id=${encodeURIComponent(bankId)}`);
   }
 
   /**
    * Create a folder, optionally under a parent folder.
    */
-  async createKnowledgeFolder(bankId: string, body: { name: string; parent_id?: string | null }) {
-    return this.fetchApi<KnowledgeNode>(
-      `/api/knowledge-base/folders?bank_id=${encodeURIComponent(bankId)}`,
-      { method: "POST", body: JSON.stringify(body) }
-    );
+  async createPageFolder(bankId: string, body: { name: string; parent_id?: string | null }) {
+    return this.fetchApi<PageNode>(`/api/pages/folders?bank_id=${encodeURIComponent(bankId)}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
   }
 
   /**
    * Create a page (mental model + tree node). Content is generated asynchronously.
    */
-  async createKnowledgePage(
+  async createPage(
     bankId: string,
     body: {
       name: string;
@@ -963,13 +1343,13 @@ export class ControlPlaneClient {
       /** Scopes which memories build the page — see `trigger.tags_match`, which defaults
        *  to `all_strict` (every tag required, untagged memories excluded). */
       tags?: string[];
-      /** Refresh settings. Applied as a patch over the knowledge-page defaults, so sending
+      /** Refresh settings. Applied as a patch over the page defaults, so sending
        *  one field does not reset the rest. */
       trigger?: { tags_match?: TagsMatch };
     }
   ) {
     return this.fetchApi<{ page_id: string; mental_model_id: string; operation_id: string | null }>(
-      `/api/knowledge-base/pages?bank_id=${encodeURIComponent(bankId)}`,
+      `/api/pages?bank_id=${encodeURIComponent(bankId)}`,
       { method: "POST", body: JSON.stringify(body) }
     );
   }
@@ -978,7 +1358,7 @@ export class ControlPlaneClient {
    * Rename/move a node and/or update a page's options. Pass `parent_id: null`
    * to move to the root. Changing `source_query` rebuilds the page's content.
    */
-  async updateKnowledgeNode(
+  async updatePageNode(
     bankId: string,
     nodeId: string,
     body: {
@@ -993,6 +1373,7 @@ export class ControlPlaneClient {
         mode?: "full" | "delta";
         refresh_after_consolidation?: boolean;
         refresh_cron?: string | null;
+        full_refresh_cron?: string | null;
         min_refresh_interval_seconds?: number | null;
         fact_types?: Array<"world" | "experience" | "observation">;
         exclude_mental_models?: boolean;
@@ -1000,8 +1381,8 @@ export class ControlPlaneClient {
       };
     }
   ) {
-    return this.fetchApi<KnowledgeNode>(
-      `/api/knowledge-base/nodes/${encodeURIComponent(nodeId)}?bank_id=${encodeURIComponent(bankId)}`,
+    return this.fetchApi<PageNode>(
+      `/api/pages/nodes/${encodeURIComponent(nodeId)}?bank_id=${encodeURIComponent(bankId)}`,
       { method: "PATCH", body: JSON.stringify(body) }
     );
   }
@@ -1009,19 +1390,19 @@ export class ControlPlaneClient {
   /**
    * Delete a node and its whole subtree.
    */
-  async deleteKnowledgeNode(bankId: string, nodeId: string) {
+  async deletePageNode(bankId: string, nodeId: string) {
     return this.fetchApi<{ status: string }>(
-      `/api/knowledge-base/nodes/${encodeURIComponent(nodeId)}?bank_id=${encodeURIComponent(bankId)}`,
+      `/api/pages/nodes/${encodeURIComponent(nodeId)}?bank_id=${encodeURIComponent(bankId)}`,
       { method: "DELETE" }
     );
   }
 
   /**
-   * Export the knowledge base as a portable markdown bundle (markdown files).
+   * Export the pages as a portable markdown bundle (markdown files).
    */
-  async exportKnowledgeBase(bankId: string) {
+  async exportPages(bankId: string) {
     return this.fetchApi<{ files: Array<{ path: string; content: string }> }>(
-      `/api/knowledge-base/export?bank_id=${encodeURIComponent(bankId)}`
+      `/api/pages/export?bank_id=${encodeURIComponent(bankId)}`
     );
   }
 
@@ -1055,6 +1436,8 @@ export class ControlPlaneClient {
     end_date?: string;
     limit?: number;
     offset?: number;
+    /** The previous page's `next_cursor`: resumes right after it (same filters, no `offset`). */
+    cursor?: string;
   }) {
     const queryParams = new URLSearchParams();
     queryParams.append("bank_id", params.bank_id);
@@ -1068,6 +1451,7 @@ export class ControlPlaneClient {
     if (params.end_date) queryParams.append("end_date", params.end_date);
     if (params.limit) queryParams.append("limit", params.limit.toString());
     if (params.offset) queryParams.append("offset", params.offset.toString());
+    if (params.cursor) queryParams.append("cursor", params.cursor);
     return this.fetchApi(`/api/documents?${queryParams}`);
   }
 
@@ -1081,11 +1465,20 @@ export class ControlPlaneClient {
   /**
    * Update tags on a document and its associated memory units
    */
-  async updateDocument(documentId: string, bankId: string, tags: string[]) {
+  async updateDocument(
+    documentId: string,
+    bankId: string,
+    update: {
+      tags?: string[];
+      add_tags?: string[];
+      remove_tags?: string[];
+      observation_scopes?: "per_tag" | "combined" | "all_combinations" | "shared" | string[][];
+    }
+  ) {
     return this.fetchApi<{ success: boolean }>(documentApi(documentId, bankId), {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tags }),
+      body: JSON.stringify(update),
     });
   }
 
@@ -1118,6 +1511,100 @@ export class ControlPlaneClient {
   }
 
   /**
+   * A document's change history, newest first: what each retain, fact edit and
+   * consolidation did to its facts and observations.
+   */
+  async getDocumentHistory(documentId: string, bankId: string, offset = 0, limit = 100) {
+    return this.fetchApi<DocumentHistoryResponse>(
+      `${documentApi(documentId, bankId, "/history")}&limit=${limit}&offset=${offset}`
+    );
+  }
+
+  /** A bank's sessions, most recently active first; `q` matches the id. */
+  async listSessions(
+    bankId: string,
+    options: {
+      q?: string;
+      limit?: number;
+      offset?: number;
+      /** Keep the sessions last active in this window (ISO-8601). */
+      start_date?: string;
+      end_date?: string;
+    } = {}
+  ) {
+    const params = new URLSearchParams();
+    if (options.q) params.append("q", options.q);
+    if (options.start_date) params.append("start_date", options.start_date);
+    if (options.end_date) params.append("end_date", options.end_date);
+    if (options.limit) params.append("limit", options.limit.toString());
+    if (options.offset) params.append("offset", options.offset.toString());
+    const query = params.toString();
+    return this.fetchApi<SessionListResponse>(
+      bankApi(bankId, `/sessions${query ? `?${query}` : ""}`),
+      undefined,
+      // Polled every few seconds: a blip must not stack up toasts.
+      { suppressErrorToast: true }
+    );
+  }
+
+  /** A session's turns in `seq` order. */
+  async getSessionTurns(
+    bankId: string,
+    sessionId: string,
+    options: { fromSeq?: number; toSeq?: number; limit?: number } = {}
+  ) {
+    const params = new URLSearchParams();
+    if (options.fromSeq) params.set("from_seq", String(options.fromSeq));
+    if (options.toSeq) params.set("to_seq", String(options.toSeq));
+    if (options.limit) params.set("limit", String(options.limit));
+    return this.fetchApi<SessionTurnsPage>(
+      bankApi(bankId, `/sessions/${encodeURIComponent(sessionId)}/turns?${params}`),
+      undefined,
+      { suppressErrorToast: true }
+    );
+  }
+
+  /** Search what was said in the bank's sessions, best first. */
+  async searchSessions(
+    bankId: string,
+    q: string,
+    options: {
+      sessionIds?: string[];
+      start_date?: string;
+      end_date?: string;
+      role?: "user" | "assistant";
+      limit?: number;
+    } = {}
+  ) {
+    const params = new URLSearchParams({ q });
+    for (const id of options.sessionIds ?? []) params.append("session_ids", id);
+    if (options.start_date) params.set("start_date", options.start_date);
+    if (options.end_date) params.set("end_date", options.end_date);
+    if (options.role) params.set("role", options.role);
+    if (options.limit) params.set("limit", String(options.limit));
+    return this.fetchApi<SessionSearchResponse>(bankApi(bankId, `/sessions/search?${params}`));
+  }
+
+  /** Change a session's flags. */
+  async updateSession(bankId: string, sessionId: string, flags: SessionFlags) {
+    return this.fetchApi<SessionSummary>(
+      bankApi(bankId, `/sessions/${encodeURIComponent(sessionId)}`),
+      {
+        method: "PATCH",
+        body: JSON.stringify(flags),
+      }
+    );
+  }
+
+  async getSession(bankId: string, sessionId: string) {
+    return this.fetchApi<SessionDetail>(
+      bankApi(bankId, `/sessions/${encodeURIComponent(sessionId)}`),
+      undefined,
+      { suppressErrorToast: true }
+    );
+  }
+
+  /**
    * Reprocess a document (re-run retain with existing content)
    */
   async reprocessDocument(documentId: string, bankId: string) {
@@ -1141,6 +1628,35 @@ export class ControlPlaneClient {
       memory_units_deleted: number;
     }>(documentApi(documentId, bankId), {
       method: "DELETE",
+    });
+  }
+
+  /**
+   * Delete every document matching a filter, or with `dry_run` only count what would go
+   */
+  async deleteDocuments(
+    bankId: string,
+    body: {
+      document_ids?: string[];
+      id_prefix?: string;
+      tags?: string[];
+      tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
+      metadata?: Record<string, string>;
+      dry_run?: boolean;
+    }
+  ) {
+    return this.fetchApi<{
+      dry_run: boolean;
+      counts: {
+        documents: number;
+        memory_units: number;
+        observations: number;
+        sources_requeued: number;
+      } | null;
+      operation_id: string | null;
+    }>(`/api/documents/delete?bank_id=${encodeURIComponent(bankId)}`, {
+      method: "POST",
+      body: JSON.stringify(body),
     });
   }
 
@@ -1276,6 +1792,7 @@ export class ControlPlaneClient {
       context?: string;
       occurredStart?: string;
       occurredEnd?: string;
+      mentionedAt?: string;
       factType?: "world" | "experience";
       entities?: string[];
       resolveEntities?: boolean;
@@ -1288,6 +1805,7 @@ export class ControlPlaneClient {
     if (update.context !== undefined) body.context = update.context;
     if (update.occurredStart !== undefined) body.occurred_start = update.occurredStart;
     if (update.occurredEnd !== undefined) body.occurred_end = update.occurredEnd;
+    if (update.mentionedAt !== undefined) body.mentioned_at = update.mentionedAt;
     if (update.factType !== undefined) body.fact_type = update.factType;
     if (update.entities !== undefined) body.entities = update.entities;
     if (update.resolveEntities !== undefined) body.resolve_entities = update.resolveEntities;
@@ -1594,6 +2112,8 @@ export class ControlPlaneClient {
       operation_type: string | null;
       created_at: string | null;
       updated_at: string | null;
+      /** When a worker picked it up (last attempt); a parent batch takes its first sub-batch's. */
+      started_at?: string | null;
       completed_at: string | null;
       error_message: string | null;
       next_retry_at?: string | null;
@@ -1738,6 +2258,8 @@ export class ControlPlaneClient {
       detail?: "metadata" | "content" | "full";
       limit?: number;
       offset?: number;
+      /** Leave out the models that back pages (standalone models only). */
+      excludePages?: boolean;
     } = {}
   ) {
     const params = new URLSearchParams();
@@ -1756,6 +2278,9 @@ export class ControlPlaneClient {
     if (options.offset !== undefined) {
       params.append("offset", String(options.offset));
     }
+    if (options.excludePages) {
+      params.append("exclude_pages", "true");
+    }
     const query = params.toString();
     // Shape of detail="full"; the endpoint DEFAULTS to "metadata", which omits
     // source_query/content/max_tokens/trigger (they come back null), so pass
@@ -1773,6 +2298,7 @@ export class ControlPlaneClient {
           mode?: "full" | "delta";
           refresh_after_consolidation: boolean;
           refresh_cron?: string | null;
+          full_refresh_cron?: string | null;
           min_refresh_interval_seconds?: number | null;
           fact_types?: Array<"world" | "experience" | "observation">;
           exclude_mental_models?: boolean;
@@ -1792,6 +2318,8 @@ export class ControlPlaneClient {
         last_memory_seen_at: string | null;
         /** Whether a memory in this model's own scope has been written since it last read them. */
         is_stale: boolean | null;
+        /** True when this model holds a page's content (not a standalone model). */
+        is_page?: boolean | null;
         /** When the last refresh failed. Set = automatic refreshes are paused for this model. */
         last_refresh_failed_at?: string | null;
         created_at: string;
@@ -1815,7 +2343,12 @@ export class ControlPlaneClient {
    */
   async listAllMentalModels(
     bankId: string,
-    options: { tags?: string[]; tagsMatch?: string; detail?: "metadata" | "content" | "full" } = {}
+    options: {
+      tags?: string[];
+      tagsMatch?: string;
+      detail?: "metadata" | "content" | "full";
+      excludePages?: boolean;
+    } = {}
   ) {
     const PAGE_SIZE = 1000;
     const items: Awaited<ReturnType<typeof this.listMentalModels>>["items"] = [];
@@ -1843,6 +2376,7 @@ export class ControlPlaneClient {
         mode?: "full" | "delta";
         refresh_after_consolidation: boolean;
         refresh_cron?: string | null;
+        full_refresh_cron?: string | null;
         min_refresh_interval_seconds?: number | null;
         fact_types?: Array<"world" | "experience" | "observation"> | null;
         exclude_mental_models?: boolean;
@@ -1892,6 +2426,7 @@ export class ControlPlaneClient {
         mode?: "full" | "delta";
         refresh_after_consolidation: boolean;
         refresh_cron?: string | null;
+        full_refresh_cron?: string | null;
         min_refresh_interval_seconds?: number | null;
         fact_types?: Array<"world" | "experience" | "observation"> | null;
         exclude_mental_models?: boolean;
@@ -1920,6 +2455,7 @@ export class ControlPlaneClient {
       trigger: {
         refresh_after_consolidation: boolean;
         refresh_cron?: string | null;
+        full_refresh_cron?: string | null;
         min_refresh_interval_seconds?: number | null;
         fact_types?: Array<"world" | "experience" | "observation">;
         exclude_mental_models?: boolean;
@@ -1960,11 +2496,13 @@ export class ControlPlaneClient {
   /**
    * Refresh a mental model (re-run source query) - async operation
    */
-  async refreshMentalModel(bankId: string, mentalModelId: string) {
+  async refreshMentalModel(bankId: string, mentalModelId: string, options?: { mode?: "full" }) {
     return this.fetchApi<{
       operation_id: string;
     }>(bankApi(bankId, `/mental-models/${encodeURIComponent(mentalModelId)}/refresh`), {
       method: "POST",
+      // "full" rewrites the document from scratch this once; the model keeps its mode.
+      ...(options?.mode ? { body: JSON.stringify({ mode: options.mode }) } : {}),
     });
   }
 
@@ -2045,19 +2583,19 @@ export class ControlPlaneClient {
    * Export documents from a bank as a transfer ZIP archive (no LLM re-extraction).
    * Pass documentIds to export specific documents, or omit to export the whole bank.
    * Set includeObservations to also carry consolidated observations. Set
-   * includeKnowledgeBase to carry Mental Models and Knowledge Pages.
+   * includePages to carry Mental Models and Pages.
    * Returns the raw zip Blob so callers can trigger a download.
    */
   async exportDocuments(
     bankId: string,
     documentIds?: string[],
     includeObservations = false,
-    includeKnowledgeBase = false
+    includePages = false
   ): Promise<Blob> {
     const params = new URLSearchParams({ bank_id: bankId });
     (documentIds || []).forEach((id) => params.append("document_id", id));
     if (includeObservations) params.set("include_observations", "true");
-    if (includeKnowledgeBase) params.set("include_knowledge_base", "true");
+    if (includePages) params.set("include_knowledge_base", "true");
     // Direct fetch (not fetchApi) because the response is a binary zip, not JSON.
     const response = await fetch(withBasePath(`/api/documents/transfer?${params.toString()}`));
     if (!response.ok) {
@@ -2301,6 +2839,211 @@ export class ControlPlaneClient {
     });
   }
 
+  // ── Knowledge banks (/api/knowledge-banks routes) ──────────────────────────
+
+  /** One page, newest first; `q` matches part of the bank id. */
+  async listKnowledgeBanks(params: { limit?: number; offset?: number; q?: string } = {}) {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined) query.set("limit", String(params.limit));
+    if (params.offset !== undefined) query.set("offset", String(params.offset));
+    if (params.q) query.set("q", params.q);
+    const qs = query.toString();
+    return this.fetchApi<KnowledgeBankListResponse>(knowledgeApi() + (qs ? `?${qs}` : ""), {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  /** Every knowledge bank, page by page: for views that show them all (the banks page, the
+   *  link picker). The bank picker searches server-side with `listKnowledgeBanks({ q })`. */
+  async listAllKnowledgeBanks(): Promise<KnowledgeBank[]> {
+    const banks: KnowledgeBank[] = [];
+    for (;;) {
+      const page = await this.listKnowledgeBanks({ limit: 100, offset: banks.length });
+      banks.push(...page.banks);
+      if (!page.banks.length || banks.length >= page.total) return banks;
+    }
+  }
+
+  async getKnowledgeBank(bankId: string) {
+    return this.fetchApi<KnowledgeBank>(knowledgeApi(bankId), {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  async createKnowledgeBank(bankId: string) {
+    return this.fetchApi<KnowledgeBank>(knowledgeApi(), {
+      method: "POST",
+      body: JSON.stringify({ bank_id: bankId }),
+    });
+  }
+
+  async deleteKnowledgeBank(bankId: string) {
+    return this.fetchApi<KnowledgeDeletedResponse>(knowledgeApi(bankId), { method: "DELETE" });
+  }
+
+  async getKnowledgeBankConfig(bankId: string) {
+    return this.fetchApi<KnowledgeBankConfig>(knowledgeApi(bankId, "config"), {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  /** Throws with the server's reason (it names the bad field); the settings section shows it, so no toast. */
+  async updateKnowledgeBankConfig(bankId: string, updates: KnowledgeBankConfigUpdates) {
+    return this.fetchApi<KnowledgeBankConfig>(
+      knowledgeApi(bankId, "config"),
+      { method: "PATCH", body: JSON.stringify({ updates }) },
+      { suppressErrorToast: true }
+    );
+  }
+
+  async resetKnowledgeBankConfig(bankId: string) {
+    return this.fetchApi<KnowledgeBankConfig>(knowledgeApi(bankId, "config"), {
+      method: "DELETE",
+    });
+  }
+
+  // A knowledge bank's background jobs: the same shapes as a memory bank's (one job table), but
+  // under /knowledge-banks — the memory banks' operations endpoints refuse a knowledge bank.
+
+  async listKnowledgeBankOperations(
+    bankId: string,
+    options?: Parameters<ControlPlaneClient["listOperations"]>[1]
+  ): ReturnType<ControlPlaneClient["listOperations"]> {
+    const params = new URLSearchParams();
+    if (options?.status) params.append("status", options.status);
+    if (options?.type) params.append("type", options.type);
+    if (options?.limit) params.append("limit", options.limit.toString());
+    if (options?.offset) params.append("offset", options.offset.toString());
+    if (options?.excludeParents) params.append("exclude_parents", "true");
+    const query = params.toString();
+    return this.fetchApi(knowledgeApi(bankId, "operations") + (query ? `?${query}` : ""), {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  async getKnowledgeBankOperation(
+    bankId: string,
+    operationId: string,
+    opts?: { includePayload?: boolean }
+  ): ReturnType<ControlPlaneClient["getOperationStatus"]> {
+    const qs = opts?.includePayload ? "?include_payload=true" : "";
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId) + qs, {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  async cancelKnowledgeBankOperation(
+    bankId: string,
+    operationId: string
+  ): ReturnType<ControlPlaneClient["cancelOperation"]> {
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId), { method: "DELETE" });
+  }
+
+  async retryKnowledgeBankOperation(
+    bankId: string,
+    operationId: string
+  ): ReturnType<ControlPlaneClient["retryOperation"]> {
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId, "retry"), {
+      method: "POST",
+    });
+  }
+
+  async deleteKnowledgeBankOperation(
+    bankId: string,
+    operationId: string
+  ): ReturnType<ControlPlaneClient["deleteOperation"]> {
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId, "delete"), {
+      method: "DELETE",
+    });
+  }
+
+  async listKnowledgeDocuments(
+    bankId: string,
+    params: {
+      limit: number;
+      offset: number;
+      q?: string;
+      status?: DocumentStatus;
+      media_type?: MediaType;
+    },
+    /** A background poll: its failures stay quiet instead of toasting every few seconds. */
+    { quiet = false }: { quiet?: boolean } = {}
+  ) {
+    const search = new URLSearchParams({
+      limit: String(params.limit),
+      offset: String(params.offset),
+    });
+    if (params.q) search.set("q", params.q);
+    if (params.status) search.set("status", params.status);
+    if (params.media_type) search.set("media_type", params.media_type);
+    return this.fetchApi<KnowledgeDocumentListResponse>(
+      `${knowledgeApi(bankId, "documents")}?${search}`,
+      { cache: "no-store" as RequestCache },
+      { suppressErrorToast: quiet }
+    );
+  }
+
+  async getKnowledgeDocument(bankId: string, documentId: string) {
+    return this.fetchApi<KnowledgeDocumentDetail>(knowledgeApi(bankId, "documents", documentId), {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  async deleteKnowledgeDocument(bankId: string, documentId: string) {
+    return this.fetchApi<KnowledgeDeletedResponse>(knowledgeApi(bankId, "documents", documentId), {
+      method: "DELETE",
+    });
+  }
+
+  async writeKnowledgeTextDocument(
+    bankId: string,
+    doc: {
+      text: string;
+      /** Defaults to `<document_id>.md`. */
+      filename?: string;
+      document_id?: string;
+      tags: string[];
+    }
+  ) {
+    // Text ingest is POST /ingest with `items`, processed in the request by default (no /documents POST).
+    return this.fetchApi<KnowledgeIngestResponse>(knowledgeApi(bankId, "ingest"), {
+      method: "POST",
+      body: JSON.stringify({ items: [doc] }),
+    });
+  }
+
+  /** Throws with the server's reason; the search panel shows it, so no toast here. */
+  async searchKnowledgeBank(bankId: string, body: KnowledgeSearchRequest) {
+    return this.fetchApi<KnowledgeSearchResponse>(
+      knowledgeApi(bankId, "search"),
+      { method: "POST", body: JSON.stringify(body) },
+      { suppressErrorToast: true, exposeUnavailable: true }
+    );
+  }
+
+  /** The bank's document tags, most used first; `q` is a `*` wildcard pattern, as `listTags`. */
+  async listKnowledgeBankTags(bankId: string, q?: string, limit?: number) {
+    const search = new URLSearchParams();
+    if (q) search.set("q", q);
+    if (limit != null) search.set("limit", String(limit));
+    const query = search.toString();
+    return this.fetchApi<KnowledgeTagsResponse>(
+      `${knowledgeApi(bankId, "tags")}${query ? `?${query}` : ""}`
+    );
+  }
+
+  /** `mediaType` counts only documents of that kind. */
+  async getKnowledgeTimeseries(bankId: string, period: ActivityPeriod, mediaType?: MediaType) {
+    const search = new URLSearchParams({ period });
+    if (mediaType) search.set("media_type", mediaType);
+    return this.fetchApi<KnowledgeTimeseriesResponse>(
+      `${knowledgeApi(bankId, "stats", "timeseries")}?${search}`,
+      {
+        cache: "no-store" as RequestCache,
+      }
+    );
+  }
+
   /**
    * Reset bank configuration to defaults
    */
@@ -2428,6 +3171,12 @@ export class ControlPlaneClient {
     );
   }
 
+  async getAuditLog(bankId: string, logId: string): Promise<AuditLogEntry> {
+    return this.fetchApi<AuditLogEntry>(
+      bankApi(bankId, `/audit-logs/${encodeURIComponent(logId)}`)
+    );
+  }
+
   async getAuditLogStats(
     bankId: string,
     options?: { action?: string; period?: string }
@@ -2450,10 +3199,13 @@ export class ControlPlaneClient {
       status?: string;
       operation?: string;
       scope?: string;
+      call_type?: LLMCallType;
       provider?: string;
       trace_id?: string;
       document_id?: string;
       memory_id?: string;
+      operation_id?: string;
+      otel_trace_id?: string;
       group?: boolean;
       start_date?: string;
       end_date?: string;
@@ -2465,10 +3217,13 @@ export class ControlPlaneClient {
     if (options?.status) params.append("status", options.status);
     if (options?.operation) params.append("operation", options.operation);
     if (options?.scope) params.append("scope", options.scope);
+    if (options?.call_type) params.append("call_type", options.call_type);
     if (options?.provider) params.append("provider", options.provider);
     if (options?.trace_id) params.append("trace_id", options.trace_id);
     if (options?.document_id) params.append("document_id", options.document_id);
     if (options?.memory_id) params.append("memory_id", options.memory_id);
+    if (options?.operation_id) params.append("operation_id", options.operation_id);
+    if (options?.otel_trace_id) params.append("otel_trace_id", options.otel_trace_id);
     if (options?.group) params.append("group", "true");
     if (options?.start_date) params.append("start_date", options.start_date);
     if (options?.end_date) params.append("end_date", options.end_date);
@@ -2480,13 +3235,27 @@ export class ControlPlaneClient {
     );
   }
 
+  /** One traced LLM request with its full input and output (the list returns only previews). */
+  async getLLMRequest(bankId: string, requestId: string): Promise<LLMRequestEntry> {
+    return this.fetchApi<LLMRequestEntry>(
+      bankApi(bankId, `/llm-requests/${encodeURIComponent(requestId)}`)
+    );
+  }
+
   async getLLMRequestStats(
     bankId: string,
-    options?: { operation?: string; period?: string }
+    options?: {
+      operation?: string;
+      call_type?: LLMCallType;
+      period?: string;
+      split_by?: LLMStatsSplit;
+    }
   ): Promise<LLMRequestStatsResponse> {
     const params = new URLSearchParams();
     if (options?.operation) params.append("operation", options.operation);
+    if (options?.call_type) params.append("call_type", options.call_type);
     if (options?.period) params.append("period", options.period);
+    if (options?.split_by) params.append("split_by", options.split_by);
     const query = params.toString();
     return this.fetchApi<LLMRequestStatsResponse>(
       bankApi(bankId, `/llm-requests/stats${query ? `?${query}` : ""}`)

@@ -25,6 +25,7 @@ import ast
 import inspect
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import asyncpg
 import pytest
@@ -68,7 +69,13 @@ class TestPoolWiring:
         # asyncpg's Connection.reset() is `if reset_query: await self.execute(...)`,
         # so an empty string is the documented way to opt out. A subclass returning
         # None would raise there instead.
-        assert _NoResetConnection.get_reset_query(None) == ""  # type: ignore[arg-type]
+        conn = SimpleNamespace(_cancelled_mid_query=False)
+        assert _NoResetConnection.get_reset_query(conn) == ""  # type: ignore[arg-type]
+        # After a cancelled query it sends one statement, once: see
+        # test_cancelled_query_releases_its_locks.py.
+        conn._cancelled_mid_query = True
+        assert _NoResetConnection.get_reset_query(conn) == "SELECT 1"  # type: ignore[arg-type]
+        assert _NoResetConnection.get_reset_query(conn) == ""  # type: ignore[arg-type]
 
     def test_asyncpg_still_rolls_back_open_transactions(self):
         # The reset *query* is skipped; Connection._reset() is not, and that is
@@ -92,11 +99,13 @@ _ADVISORY_LOCK_ALLOWED = {_API_ROOT / "migrations.py"}
 
 # The pool's own session GUCs (this is the state the reset used to wipe and the
 # per-acquire setup used to re-send) plus extension bootstrap, which runs on a
-# SQLAlchemy migration connection rather than the asyncpg pool.
+# SQLAlchemy migration connection rather than the asyncpg pool. The admin CLI sets
+# the vchord search_path on its own asyncpg.connect() connection, never a pooled one (#7331).
 _SESSION_SET_ALLOWED = {
     _API_ROOT / "engine" / "db" / "postgresql.py",
     _API_ROOT / "engine" / "memory_engine.py",
     _API_ROOT / "_pg_extensions.py",
+    _API_ROOT / "admin" / "cli.py",
 }
 
 _LISTEN = re.compile(r"(?<!UN)\bLISTEN\b|\bNOTIFY\b", re.IGNORECASE)

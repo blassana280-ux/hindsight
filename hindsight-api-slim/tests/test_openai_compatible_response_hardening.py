@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pydantic import BaseModel
 
+from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
+from hindsight_api.engine.llm_interface import ProviderContentPolicyError
 from hindsight_api.engine.llm_trace import (
     current_response_usage,
     reset_response_usage,
@@ -22,6 +24,9 @@ from hindsight_api.engine.providers.openai_compatible_llm import (
 )
 from hindsight_api.worker.stage import StageHolder, bind_holder, set_stage
 from tests.ollama_stub import OllamaStub, chat_body, ollama_stub
+
+# These tests assert the default json_object behaviour, not a job's JSON-mode override.
+pytestmark = pytest.mark.usefixtures("default_json_mode")
 
 
 class SimpleJsonResponse(BaseModel):
@@ -109,7 +114,8 @@ async def test_json_object_call_adds_json_hint_to_user_message():
 
     assert result.ok is True
     sent_messages = create.call_args.kwargs["messages"]
-    assert sent_messages[0]["content"].startswith("Return valid json only.")
+    # Appended, not prepended: text in front of the last user turn broke the cached prefix (#6422).
+    assert sent_messages[0]["content"].endswith("Return whether this worked.\n\nReturn valid json only.")
 
 
 @pytest.mark.asyncio
@@ -239,7 +245,8 @@ async def test_repairable_json_is_recovered_instead_of_being_dropped():
 
     The trailing comma is what json_repair exists to fix. Before #3683 this
     provider parsed with bare json.loads and raised once the retries ran out,
-    so the facts in the response never reached the caller.
+    so the facts in the response never reached the caller. Until #7231 the repair
+    waited for the retry budget to run out; now the first reply is repaired.
     """
     llm = _llm()
     create = AsyncMock(return_value=_response(content='{"ok": true,}'))
@@ -256,6 +263,25 @@ async def test_repairable_json_is_recovered_instead_of_being_dropped():
         ).content
 
     assert result.ok is True
+    assert create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_ollama_native_repairs_without_a_retry():
+    """#7231: the native /api/chat path repairs a slip on the first reply too."""
+    async with ollama_stub(chat_body('{"ok": true,}', done_reason="stop")) as stub:
+        with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
+            result = (
+                await _ollama_llm(stub).call(
+                    messages=[{"role": "user", "content": "Return whether this worked."}],
+                    response_format=SimpleJsonResponse,
+                    max_retries=2,
+                    initial_backoff=0,
+                )
+            ).content
+
+    assert result.ok is True
+    assert len(stub.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -270,8 +296,8 @@ async def test_repeated_output_does_not_cut_the_retry_budget_short():
     llm = _llm()
     create = AsyncMock(
         side_effect=[
-            _response(content='{"ok": true,}'),
-            _response(content='{"ok": true,}'),
+            _response(content="not json at all"),
+            _response(content="not json at all"),
             _response(content='{"ok": true}'),
         ]
     )
@@ -296,12 +322,14 @@ async def test_a_changed_response_still_earns_a_fresh_generation():
     """Flaky malformed output keeps its re-rolls (#3683).
 
     Output that differs each time is the case a fresh generation can actually
-    fix, so the retry ladder must run to the end of the budget.
+    fix, so the retry ladder must run to the end of the budget. Neither bad reply
+    can be saved locally: prose does not parse, and ``{"ok": `` repairs to an empty
+    string the schema rejects, which counts as unparseable too (#7231).
     """
     llm = _llm()
     create = AsyncMock(
         side_effect=[
-            _response(content='{"ok": true,}'),
+            _response(content="not json at all"),
             _response(content='{"ok": '),
             _response(content='{"ok": true}'),
         ]
@@ -597,3 +625,81 @@ def test_rate_limit_retry_at_ignores_a_non_positive_or_unparsable_retry_after() 
     for value in (0, -5, "soon", None):
         error = SimpleNamespace(body={"detail": {"retry_after": value}}, response=SimpleNamespace(headers={}))
         assert _rate_limit_retry_at(error) is None
+
+
+_MISTRAL_THINKING = {"type": "thinking", "thinking": [{"type": "text", "text": "Let me think. <think>"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocks,response_format,expected",
+    [
+        ([_MISTRAL_THINKING, {"type": "text", "text": "ok"}], None, "ok"),
+        (
+            [_MISTRAL_THINKING, {"type": "text", "text": '{"ok": '}, {"type": "text", "text": "true}"}],
+            SimpleJsonResponse,
+            SimpleJsonResponse(ok=True),
+        ),
+    ],
+)
+async def test_mistral_content_blocks_are_read_as_their_text(blocks, response_format, expected):
+    """Mistral reasoning models send content as typed blocks; every call crashed on them (#6758)."""
+    llm = _llm()
+    llm._client.chat.completions.create = AsyncMock(return_value=_response(content=blocks))
+
+    with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
+        result = await llm.call(
+            messages=[{"role": "user", "content": "Return whether this worked."}],
+            response_format=response_format,
+            max_retries=0,
+        )
+
+    assert result.content == expected
+
+
+@pytest.mark.asyncio
+async def test_mistral_reply_with_only_thinking_is_an_empty_reply():
+    """No text block means no answer: the empty-content error, not a crash or a blank answer."""
+    llm = _llm()
+    llm._client.chat.completions.create = AsyncMock(return_value=_response(content=[_MISTRAL_THINKING]))
+
+    with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
+        with pytest.raises(ProviderResponseError, match="empty message content"):
+            await llm.call(messages=[{"role": "user", "content": "Say ok."}], max_retries=0)
+
+
+@pytest.mark.asyncio
+async def test_content_filter_is_a_content_policy_refusal_and_not_retried():
+    """#6503: an empty content_filter answer is a refusal, sent once."""
+    llm = _llm()
+    create = AsyncMock(return_value=_response(content=None, finish_reason="content_filter"))
+    llm._client.chat.completions.create = create
+
+    with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
+        with pytest.raises(ProviderContentPolicyError):
+            await llm.call(
+                messages=[{"role": "user", "content": "x"}],
+                response_format=SimpleJsonResponse,
+                max_retries=3,
+                initial_backoff=0,
+            )
+
+    assert create.await_count == 1
+
+
+@pytest.mark.parametrize(("status", "expected_requests"), [(400, 1), (503, 3)])
+async def test_ollama_native_retries_only_what_can_succeed(status, expected_requests):
+    """A 4xx (here Ollama's context overflow) fails the same way on every resend (#7260)."""
+    error = {"error": "the prompt is longer than the context length currently available to the model"}
+    async with ollama_stub(error, status=status) as stub:
+        with patch("hindsight_api.engine.providers.openai_compatible_llm.get_metrics_collector"):
+            llm = _ollama_llm(stub)
+            with pytest.raises(UpstreamHTTPError):
+                await llm.call(
+                    messages=[{"role": "user", "content": "hi"}],
+                    response_format=SimpleJsonResponse,
+                    max_retries=2,
+                    initial_backoff=0,
+                )
+
+    assert len(stub.requests) == expected_requests

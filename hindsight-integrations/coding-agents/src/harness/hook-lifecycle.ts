@@ -5,12 +5,17 @@
  * cannot silently drift between the runtime and installer.
  */
 import { runHook, type HookSpec } from "../core/hook";
+import { claimPromptMark } from "../core/session-cache";
 import { runRetainHook, type RetainHookSpec } from "../core/retain-hook";
+import { SESSION_HARNESSES } from "../core/session-events";
 import { runSessionStartHook, type SessionStartHookSpec } from "../core/session-start";
 import { ensureTraecodeWorkspaceMcp } from "../core/traecode-mcp";
-import { readCodexTranscript } from "../core/transcript-codex";
+import { codexOriginator, readCodexTranscript } from "../core/transcript-codex";
 import { readCursorTranscript } from "../core/transcript-cursor";
-import { readAntigravityTranscript } from "../core/transcript-antigravity";
+import {
+  readAntigravityPromptTurn,
+  readAntigravityTranscript,
+} from "../core/transcript-antigravity";
 import { readCopilotTranscript } from "../core/transcript-copilot";
 import { grokTranscriptPath, readGrokTranscript } from "../core/transcript-grok";
 import { readDevinTranscript } from "../core/transcript-devin";
@@ -19,6 +24,8 @@ import { readQwenTranscript } from "../core/transcript-qwen";
 import { readDroidTranscript } from "../core/transcript-droid";
 import { zcodeAssistantText } from "../core/transcript-zcode";
 import { kimiPromptText, kimiSessionDir, readKimiTranscript } from "../core/transcript-kimi";
+import { readWorkbuddyTranscript } from "../core/transcript-workbuddy";
+import { readCodebuddyTranscript } from "../core/transcript-codebuddy-ide";
 
 export type HookHarnessName =
   | "claude-code"
@@ -33,7 +40,9 @@ export type HookHarnessName =
   | "factory-droid"
   | "zcode"
   | "traecode"
-  | "kimi-code";
+  | "kimi-code"
+  | "workbuddy"
+  | "codebuddy";
 export type HookLifecycle = "sessionStart" | "prompt" | "stop";
 /**
  * How the HOST spells one hook registration.
@@ -54,6 +63,9 @@ export interface HookInstallSpec {
   entry: string;
   /** In `HookHarnessSpec.timeoutUnit` — NOT always seconds. See that field. */
   timeout?: number;
+  /** Installed only when the config asks for autoInject "thoughts" (core/config.ts asksForThoughts):
+   *  the live session's tool hook would otherwise start a process on every tool call for nothing. */
+  whenThoughts?: true;
 }
 
 /**
@@ -159,16 +171,24 @@ const antigravityCwd = (ev: Record<string, unknown>): string | undefined =>
 const antigravityPrompt: HookSpec = {
   harness: "antigravity-cli",
   requireCwd: true,
-  parse: (ev) => ({
-    // Antigravity's PreInvocation payload deliberately omits the prompt. Its transcript is already
-    // persisted at that point, so recover the latest real user turn from the supplied JSONL path.
-    prompt: readAntigravityTranscript(ev.transcriptPath as string | undefined)
-      .filter((turn) => turn.role === "user")
-      .at(-1)?.content,
-    cwd: antigravityCwd(ev),
-    sessionId: ev.conversationId as string | undefined,
+  parse: (ev) => {
+    // PreInvocation carries no prompt and fires before EVERY planner step, tool steps included.
+    // Recall the newest user message once: a follow-up sent mid-turn is picked up on the next
+    // step, and the steps after it stay silent (#6944).
+    // No claim without a workspace: runHook drops that event (requireCwd), and a claimed message
+    // would then never be recalled.
+    const sessionId = ev.conversationId as string | undefined;
+    const cwd = antigravityCwd(ev);
+    const turn = readAntigravityPromptTurn(ev.transcriptPath as string | undefined);
+    const fresh =
+      turn && sessionId && cwd && claimPromptMark("antigravity-cli", sessionId, turn.line);
+    return { prompt: fresh ? turn.prompt : undefined, cwd, sessionId };
+  },
+  // `systemMessage` stays in the trajectory, so recall survives the turn's tool calls. agy
+  // deprecated `ephemeralMessage`; on agy 1.5.4–1.5.9 it reached only the first model call (#6632).
+  emit: (context) => ({
+    injectSteps: context ? [{ systemMessage: { systemMessage: context } }] : [],
   }),
-  emit: (context) => ({ injectSteps: context ? [{ ephemeralMessage: context }] : [] }),
 };
 
 const cursorPrompt: HookSpec = {
@@ -229,6 +249,50 @@ const standardSessionStart = (harness: string): SessionStartHookSpec => ({
 });
 
 /**
+ * WorkBuddy and CodeBuddy share the `@genie/agent-cli` engine, which differs from Claude Code in two
+ * ways that matter here (both read from its bundle):
+ *   - when a hook's output carries no `hookSpecificOutput.additionalContext`, the engine pastes the
+ *     hook's RAW stdout into the model's context — our JSON, ANSI-coloured banner and all.
+ *     `suppressOutput` turns that fallback off; `additionalContext` still reaches the model and
+ *     `systemMessage` is still shown to the user.
+ *   - its SessionStart payload has no `cwd`; the engine sets CODEBUDDY_PROJECT_DIR on every hook.
+ */
+const genieSessionStart = (harness: string): SessionStartHookSpec => {
+  const base = standardSessionStart(harness);
+  return {
+    ...base,
+    parse: (ev) => ({
+      cwd: (ev.cwd as string | undefined) || process.env.CODEBUDDY_PROJECT_DIR,
+      sessionId: ev.session_id as string | undefined,
+    }),
+    emit: (out) => ({ ...(base.emit(out) as object), suppressOutput: true }),
+  };
+};
+
+const geniePrompt = (harness: string): HookSpec => ({
+  ...claudePrompt,
+  harness,
+  emit: (context, notice, ev) => ({
+    ...(claudePrompt.emit(context, notice, ev) as object),
+    suppressOutput: true,
+  }),
+});
+
+const genieRetain = (
+  harness: string,
+  readTranscript: RetainHookSpec["readTranscript"]
+): RetainHookSpec => ({
+  hostTimeoutSec: 60,
+  harness,
+  parse: (ev) => ({
+    sessionId: ev.session_id as string | undefined,
+    transcriptPath: ev.transcript_path as string | undefined,
+    cwd: ev.cwd as string | undefined,
+  }),
+  readTranscript,
+});
+
+/**
  * Grok Build also runs the hooks in ~/.claude/settings.json (its Claude compatibility layer), so
  * without this gate every Grok session would run Claude Code's hooks next to Grok's own: a second
  * SessionStart injection, a second recall per prompt, and a retain tagged claude-code. Grok's hook
@@ -244,17 +308,38 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       prompt: { event: "UserPromptSubmit", entry: "claude-hook.js", timeout: 30 },
       stop: { event: "Stop", entry: "claude-stop-hook.js", timeout: 60 },
     },
-    sessionStart: { ...standardSessionStart("claude-code"), accept: notGrokHosted },
-    prompt: { ...claudePrompt, accept: notGrokHosted },
+    // The live session (autoInject: "thoughts"; installed only then, see whenThoughts). Every tool, not only edits:
+    // a heads-up must reach the agent on its first read, before it has changed anything. The hook
+    // returns in milliseconds; the sync runs detached (see core/live-entry.ts).
+    additionalHooks: [
+      {
+        event: "PostToolUse",
+        entry: SESSION_HARNESSES["claude-code"].entry,
+        timeout: 10,
+        whenThoughts: true,
+      },
+    ],
+    // Claude Code paints color codes in systemMessage; hosts left without `color` get plain text,
+    // since one that does not paint them shows the codes as text (#6502).
+    sessionStart: { ...standardSessionStart("claude-code"), accept: notGrokHosted, color: true },
+    prompt: { ...claudePrompt, accept: notGrokHosted, color: true },
     retain: {
       hostTimeoutSec: 60,
       harness: "claude-code",
       accept: notGrokHosted,
+      // A late live-session note is shown to the user at once (`systemMessage`), and reaches the agent
+      // with the next prompt. Not `decision: "block"`: Claude Code labels that "Stop hook error".
+      stopShowsNotes: true,
       parse: (ev) => ({
         sessionId: ev.session_id as string | undefined,
         transcriptPath: ev.transcript_path as string | undefined,
         cwd: ev.cwd as string | undefined,
+        // The transcript may not hold the final reply yet when Stop fires after a tool call (#5790).
+        lastAssistantMessage: ev.last_assistant_message as string | undefined,
+        reply: ev.last_assistant_message as string | undefined,
       }),
+      // Prose passes through; a content-block list becomes its text.
+      readReply: dcodeAssistantText,
     },
   },
   codex: {
@@ -264,17 +349,30 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       prompt: { event: "UserPromptSubmit", entry: "codex-hook.js", timeout: 30 },
       stop: { event: "Stop", entry: "codex-stop-hook.js", timeout: 60 },
     },
+    // The live session, as on Claude Code: Codex's PostToolUse hook speaks Claude's protocol.
+    additionalHooks: [
+      {
+        event: "PostToolUse",
+        entry: SESSION_HARNESSES.codex.entry,
+        timeout: 10,
+        whenThoughts: true,
+      },
+    ],
     sessionStart: standardSessionStart("codex"),
     prompt: codexPrompt,
     retain: {
       hostTimeoutSec: 60,
       harness: "codex",
+      // Codex's Stop hook shows no message: a late note just waits for the next prompt.
       parse: (ev) => ({
         sessionId: ev.session_id as string | undefined,
         transcriptPath: ev.transcript_path as string | undefined,
         cwd: ev.cwd as string | undefined,
+        reply: ev.last_assistant_message as string | undefined,
       }),
+      readReply: dcodeAssistantText,
       readTranscript: readCodexTranscript,
+      originator: codexOriginator,
     },
   },
   dcode: {
@@ -335,6 +433,9 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       prompt: { event: "beforeSubmitPrompt", entry: "cursor-hook.js" },
       stop: { event: "stop", entry: "cursor-stop-hook.js", timeout: 30 },
     },
+    // Cursor's sessionStart never fires after a compaction; its preCompact hook resets the session
+    // so the next prompt delivers memory again (#6527). See COMPACTION_EVENTS.
+    additionalHooks: [{ event: "preCompact", entry: "cursor-sessionstart-hook.js", timeout: 30 }],
     sessionStart: {
       harness: "cursor-cli",
       parse: (ev) => ({
@@ -434,6 +535,10 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       prompt: { event: "UserPromptSubmit", entry: "grok-hook.js", timeout: 30 },
       stop: { event: "Stop", entry: "grok-stop-hook.js", timeout: 60 },
     },
+    // Grok hands the model `additionalContext` from TOOL hooks only: SessionStart is observe-only
+    // and UserPromptSubmit can only block (#5467). Both stash their context instead, and the
+    // prompt entry, also registered on PostToolUse, delivers it beside the next tool result.
+    additionalHooks: [{ event: "PostToolUse", entry: "grok-hook.js", timeout: 30 }],
     sessionStart: {
       ...standardSessionStart("grok-build"),
       // Grok's wire envelope is camelCase, unlike Claude's similarly named hook events.
@@ -441,10 +546,19 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
         cwd: ev.cwd as string | undefined,
         sessionId: ev.sessionId as string | undefined,
       }),
+      deferContextToToolHook: true,
     },
     prompt: {
       ...claudePrompt,
       harness: "grok-build",
+      toolHook: {
+        // Grok names the event twice: snake_case `hookEventName`, plus a Claude-named alias.
+        accept: (ev) =>
+          ev.hookEventName === "post_tool_use" || ev.hook_event_name === "PostToolUse",
+        emit: (context) => ({
+          hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context },
+        }),
+      },
       parse: (ev) => ({
         prompt: ev.prompt as string | undefined,
         cwd: ev.cwd as string | undefined,
@@ -646,6 +760,9 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       prompt: { event: "UserPromptSubmit", entry: "kimi-hook.js", timeout: 30 },
       stop: { event: "Stop", entry: "kimi-stop-hook.js", timeout: 60 },
     },
+    // Kimi's SessionStart is startup/resume only; PostCompact resets the session so the next
+    // prompt delivers memory again (#6527). See COMPACTION_EVENTS.
+    additionalHooks: [{ event: "PostCompact", entry: "kimi-sessionstart-hook.js", timeout: 30 }],
     sessionStart: {
       harness: "kimi-code",
       parse: (ev) => ({
@@ -689,6 +806,48 @@ export const HOOK_HARNESSES: Record<HookHarnessName, HookHarnessSpec> = {
       },
       readTranscript: readKimiTranscript,
     },
+  },
+  /**
+   * WorkBuddy (Tencent's AI workbench) keeps a durable transcript at
+   * ~/.workbuddy/projects/<cwd-encoded>/<uuid>.jsonl and speaks Claude's hook protocol —
+   * `session_id` / `transcript_path` / `cwd` in, hookSpecificOutput + systemMessage out — apart
+   * from the two quirks genieSessionStart/geniePrompt handle. The other host-specific piece is the
+   * transcript SCHEMA: `type:"message"` records carrying top-level `role`/`content`, which
+   * core/transcript-workbuddy.ts normalizes. Its Stop payload fills `transcript_path` for real (the
+   * engine's own getHookTranscriptPath), so it retains through `readTranscript` like every other
+   * file-backed host rather than the journal ZCode needs.
+   * CodeBuddy Code ships the same @genie/agent-cli engine and reuses this reader (see `codebuddy`).
+   */
+  workbuddy: {
+    configStyle: "nested",
+    install: {
+      sessionStart: { event: "SessionStart", entry: "workbuddy-sessionstart-hook.js", timeout: 30 },
+      prompt: { event: "UserPromptSubmit", entry: "workbuddy-hook.js", timeout: 30 },
+      stop: { event: "Stop", entry: "workbuddy-stop-hook.js", timeout: 60 },
+    },
+    sessionStart: genieSessionStart("workbuddy"),
+    prompt: geniePrompt("workbuddy"),
+    retain: genieRetain("workbuddy", readWorkbuddyTranscript),
+  },
+  /**
+   * CodeBuddy — the same `@genie/agent-cli` engine WorkBuddy ships, running under its own product
+   * config (`~/.codebuddy`; WorkBuddy only renames the home folder). Hook names and payload shape
+   * are identical, so this spec differs from `workbuddy` in the files the installer writes, the
+   * harness name stamped on what it retains — and ONE thing more: CodeBuddy ships in two hosts whose
+   * transcripts do NOT look alike. CodeBuddy Code (the CLI) writes the WorkBuddy JSONL, while the
+   * IDE hands the Stop hook its own `<conversation>/index.json` directory layout. So the reader is
+   * a dispatcher on the shape it was handed (core/transcript-codebuddy-ide.ts).
+   */
+  codebuddy: {
+    configStyle: "nested",
+    install: {
+      sessionStart: { event: "SessionStart", entry: "codebuddy-sessionstart-hook.js", timeout: 30 },
+      prompt: { event: "UserPromptSubmit", entry: "codebuddy-hook.js", timeout: 30 },
+      stop: { event: "Stop", entry: "codebuddy-stop-hook.js", timeout: 60 },
+    },
+    sessionStart: genieSessionStart("codebuddy"),
+    prompt: geniePrompt("codebuddy"),
+    retain: genieRetain("codebuddy", readCodebuddyTranscript),
   },
 };
 

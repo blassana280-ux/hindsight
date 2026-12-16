@@ -4,9 +4,11 @@ import { useState, useEffect, useRef, useMemo, type ReactNode } from "react";
 import { useTranslations } from "next-intl";
 import { useBank } from "@/lib/bank-context";
 import { useFeatures } from "@/lib/features-context";
+import { LinkedKnowledgeBanksPicker } from "@/components/linked-knowledge-banks";
 import { client, type BankAliasEntry } from "@/lib/api";
 import { PreviewPromptButton } from "@/components/prompt-preview-dialog";
 import { TagFilterInput } from "@/components/tag-filter-input";
+import { DirectivesRows } from "@/components/directives-rows";
 import type {
   ConsolidationStrategiesPreview,
   StrategyRulePreview,
@@ -47,13 +49,20 @@ import {
   type ObservationsEdits,
   type ConsolidationSettings,
   type ConsolidationStrategy,
+  type ObservationScopes,
+  type ObservationScopesMode,
   type ScopePattern,
   type StrategyTagsMatch,
+  OBSERVATION_SCOPES_MODES,
   compactStrategy,
   scopesLabel,
+  scopesToText,
   strategyOverridesSomething,
   suggestedTags,
+  textToScopes,
 } from "@/lib/observations-config";
+import { RECALL_FIELDS, recallSlice, type RecallEdits } from "@/lib/recall-config";
+import { SESSION_CONFIG_FIELDS, sessionConfigSlice, type SessionConfigEdits } from "@/lib/sessions";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -78,7 +87,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
-import { AlertCircle, Plus, Trash2, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
+import { AlertCircle, Plus, Trash2, ChevronLeft, ChevronRight } from "lucide-react";
 import { IdChip } from "@/components/ui/facet-chip";
 import { Spinner } from "@/components/ui/spinner";
 import { Card } from "@/components/ui/card";
@@ -109,7 +118,26 @@ type StrategiesEdits = {
 
 type MCPEdits = {
   mcp_enabled_tools: string[] | null;
+  // Read from the overrides, like default_timezone: saving the section must not
+  // copy an inherited (server or tenant) value onto the bank as its own.
+  mcp_server_instructions: string | null;
+  // The IANA zone a time with no UTC offset is read in. null = inherit the
+  // server default; read from the overrides so saving the tool list never
+  // pins the bank to whatever zone the server happens to resolve today.
+  default_timezone: string | null;
 };
+
+// The Knowledge Banks section: what this bank links, and how reflect searches it.
+type KnowledgeEdits = {
+  // Knowledge banks reflect also searches; null = none linked.
+  knowledge_banks: string[] | null;
+  // How reflect searches them. Read from the overrides: null = inherit the server default.
+  reflect_kb_search_media_types: string[] | null;
+  reflect_kb_search_apply_tags: boolean | null;
+};
+
+const KB_MEDIA_TYPES = ["document", "image", "audio", "video", "text"] as const;
+const KB_SEARCH_FIELDS = ["reflect_kb_search_media_types", "reflect_kb_search_apply_tags"] as const;
 
 type GeminiSafetySetting = {
   category: string;
@@ -132,24 +160,25 @@ type DocStorageEdits = {
   store_document_text: boolean | null;
 };
 
-// Mental models and the knowledge pages backed by them. null = inherit the
+// Mental models and the pages backed by them. null = inherit the
 // server default.
 type MentalModelsEdits = {
   mental_model_min_refresh_interval_seconds: number | null;
 };
 
 // The bank's default reflect options (reflect_default_options). Stored as one
-// object, edited as two fields; null means "not set", so reflect falls back to
+// object, edited as three fields; null means "not set", so reflect falls back to
 // the shipped default.
 type ReflectOptionsEdits = {
   reflect_search_observations_max_tokens: number | null;
   reflect_search_observations_include_entities: boolean | null;
+  reflect_search_mental_models_max_tokens: number | null;
 };
 
-// The server's built-in knowledge-page trigger (MemoryEngine.KNOWLEDGE_PAGE_DEFAULT_TRIGGER).
+// The server's built-in page trigger (MemoryEngine.PAGE_DEFAULT_TRIGGER).
 // The configured default merges over it, so the form starts from the pair to show
 // what a new page actually gets.
-const KNOWLEDGE_PAGE_BUILTIN_TRIGGER = {
+const PAGE_BUILTIN_TRIGGER = {
   mode: "delta",
   fact_types: ["observation"],
   exclude_mental_models: true,
@@ -157,23 +186,13 @@ const KNOWLEDGE_PAGE_BUILTIN_TRIGGER = {
 } as const;
 
 function effectivePageTrigger(configured: Record<string, any> | null | undefined): TriggerForm {
-  const merged: Record<string, any> = { ...KNOWLEDGE_PAGE_BUILTIN_TRIGGER, ...configured };
+  const merged: Record<string, any> = { ...PAGE_BUILTIN_TRIGGER, ...configured };
   // Same exclusivity rule as the server's merge: a configured cron replaces the
   // built-in refresh-after-consolidation.
   if (configured?.refresh_cron && configured.refresh_after_consolidation === undefined)
     merged.refresh_after_consolidation = false;
   return triggerFormFromTrigger(merged);
 }
-
-// Recall pipeline stages. null = inherit the server default (all four ship
-// enabled); explicit false switches that stage off for this bank, trading
-// recall breadth for latency. Semantic always runs — it is the baseline arm.
-type RecallEdits = {
-  enable_text_search: boolean | null;
-  enable_temporal_retrieval: boolean | null;
-  enable_graph_retrieval: boolean | null;
-  enable_reranking: boolean | null;
-};
 
 // ─── Gemini safety settings catalogue ────────────────────────────────────────
 
@@ -240,6 +259,7 @@ function getMcpToolGroups(t: (key: string) => string): McpToolGroup[] {
       label: t("mcpGroupMentalModels"),
       tools: [
         "list_mental_models",
+        "search_mental_models",
         "get_mental_model",
         "create_mental_model",
         "update_mental_model",
@@ -261,7 +281,7 @@ function getMcpToolGroups(t: (key: string) => string): McpToolGroup[] {
     {
       key: "documents",
       label: t("mcpGroupDocuments"),
-      tools: ["list_documents", "get_document", "delete_document"],
+      tools: ["list_documents", "get_document", "update_document", "delete_document"],
     },
     {
       key: "operations",
@@ -270,17 +290,22 @@ function getMcpToolGroups(t: (key: string) => string): McpToolGroup[] {
     },
     { key: "tags", label: t("mcpGroupTags"), tools: ["list_tags"] },
     {
-      key: "knowledgeBase",
-      label: t("mcpGroupKnowledgeBase"),
+      key: "pages",
+      label: t("mcpGroupPages"),
       tools: [
-        "get_knowledge_base_tree",
-        "search_knowledge_base",
-        "get_knowledge_page",
-        "create_knowledge_folder",
-        "create_knowledge_page",
-        "update_knowledge_node",
-        "delete_knowledge_node",
+        "get_page_tree",
+        "search_pages",
+        "get_page",
+        "create_page_folder",
+        "create_page",
+        "update_page_node",
+        "delete_page_node",
       ],
+    },
+    {
+      key: "sessions",
+      label: t("mcpGroupSessions"),
+      tools: ["list_sessions", "search_sessions", "get_session"],
     },
   ];
 }
@@ -298,6 +323,7 @@ const MCP_ALL_TOOLS: string[] = [
   "delete_bank",
   "clear_memories",
   "list_mental_models",
+  "search_mental_models",
   "get_mental_model",
   "create_mental_model",
   "update_mental_model",
@@ -313,20 +339,43 @@ const MCP_ALL_TOOLS: string[] = [
   "invalidate_memory",
   "list_documents",
   "get_document",
+  "update_document",
   "delete_document",
   "list_operations",
   "get_operation",
   "cancel_operation",
   "list_tags",
-  "get_knowledge_base_tree",
-  "search_knowledge_base",
-  "get_knowledge_page",
-  "create_knowledge_folder",
-  "create_knowledge_page",
-  "update_knowledge_node",
-  "delete_knowledge_node",
+  "get_page_tree",
+  "search_pages",
+  "get_page",
+  "create_page_folder",
+  "create_page",
+  "update_page_node",
+  "delete_page_node",
+  "list_sessions",
+  "search_sessions",
+  "get_session",
 ];
 const ALL_TOOLS: string[] = MCP_ALL_TOOLS;
+// Mirrors MCP_SERVER_INSTRUCTIONS_MAX_CHARS in the API, which rejects anything longer.
+const MCP_SERVER_INSTRUCTIONS_MAX_CHARS = 4000;
+
+// Old MCP tool names a stored allow-list may still hold; the server maps them to
+// the new names, so show them checked under the new name. Remove in 2.x.
+const MCP_RENAMED_TOOLS: Record<string, string> = {
+  get_knowledge_base_tree: "get_page_tree",
+  search_knowledge_base: "search_pages",
+  get_knowledge_page: "get_page",
+  create_knowledge_folder: "create_page_folder",
+  create_knowledge_page: "create_page",
+  update_knowledge_node: "update_page_node",
+  delete_knowledge_node: "delete_page_node",
+};
+
+function normalizeMcpTools(tools: string[] | null | undefined): string[] | null {
+  if (!tools) return null;
+  return [...new Set(tools.map((tool) => MCP_RENAMED_TOOLS[tool] ?? tool))];
+}
 
 // ─── Slice helpers ────────────────────────────────────────────────────────────
 
@@ -356,9 +405,22 @@ function strategiesSlice(config: Record<string, any>): StrategiesEdits {
   };
 }
 
-function mcpSlice(config: Record<string, any>): MCPEdits {
+function mcpSlice(config: Record<string, any>, overrides: Record<string, any>): MCPEdits {
   return {
-    mcp_enabled_tools: config.mcp_enabled_tools ?? null,
+    mcp_enabled_tools: normalizeMcpTools(config.mcp_enabled_tools),
+    mcp_server_instructions: overrides.mcp_server_instructions ?? null,
+    default_timezone: overrides.default_timezone ?? null,
+  };
+}
+
+function knowledgeSlice(
+  config: Record<string, any>,
+  overrides: Record<string, any>
+): KnowledgeEdits {
+  return {
+    knowledge_banks: config.knowledge_banks?.length ? config.knowledge_banks : null,
+    reflect_kb_search_media_types: overrides.reflect_kb_search_media_types ?? null,
+    reflect_kb_search_apply_tags: overrides.reflect_kb_search_apply_tags ?? null,
   };
 }
 
@@ -402,6 +464,11 @@ function ReflectOptionsSummary({ options }: { options: ReflectOptionsEdits }) {
     options.reflect_search_observations_include_entities === false
       ? t("reflectObservationsEntitiesOff")
       : t("reflectObservationsEntitiesOn"),
+    options.reflect_search_mental_models_max_tokens != null
+      ? t("reflectMentalModelsMaxTokensChip", {
+          tokens: options.reflect_search_mental_models_max_tokens,
+        })
+      : t("reflectMentalModelsMaxTokensChipDefault"),
   ];
   return (
     <div className="flex flex-wrap gap-1.5">
@@ -423,15 +490,7 @@ function reflectOptionsSlice(overrides: Record<string, any>): ReflectOptionsEdit
     reflect_search_observations_max_tokens: opts.reflect_search_observations_max_tokens ?? null,
     reflect_search_observations_include_entities:
       opts.reflect_search_observations_include_entities ?? null,
-  };
-}
-
-function recallSlice(overrides: Record<string, any>): RecallEdits {
-  return {
-    enable_text_search: overrides.enable_text_search ?? null,
-    enable_temporal_retrieval: overrides.enable_temporal_retrieval ?? null,
-    enable_graph_retrieval: overrides.enable_graph_retrieval ?? null,
-    enable_reranking: overrides.enable_reranking ?? null,
+    reflect_search_mental_models_max_tokens: opts.reflect_search_mental_models_max_tokens ?? null,
   };
 }
 
@@ -467,22 +526,24 @@ export function BankConfigView() {
   );
   const [reflectEdits, setReflectEdits] = useState<ProfileData>(DEFAULT_PROFILE);
   // Reflect's default options are edited in their own dialog and saved from
-  // there, apart from the section's Save — same as the knowledge-page trigger.
+  // there, apart from the section's Save — same as the page trigger.
   const [reflectOptionsOpen, setReflectOptionsOpen] = useState(false);
   const [reflectOptionsForm, setReflectOptionsForm] = useState<ReflectOptionsEdits>(
     reflectOptionsSlice({})
   );
   const [reflectOptionsSaving, setReflectOptionsSaving] = useState(false);
   const [reflectOptionsError, setReflectOptionsError] = useState<string | null>(null);
-  const [mcpEdits, setMcpEdits] = useState<MCPEdits>(mcpSlice({}));
+  const [mcpEdits, setMcpEdits] = useState<MCPEdits>(mcpSlice({}, {}));
+  const [knowledgeEdits, setKnowledgeEdits] = useState<KnowledgeEdits>(knowledgeSlice({}, {}));
   const [geminiEdits, setGeminiEdits] = useState<GeminiEdits>(geminiSlice({}));
   const [auditEdits, setAuditEdits] = useState<AuditEdits>(auditSlice({}));
   const [docStorageEdits, setDocStorageEdits] = useState<DocStorageEdits>(docStorageSlice({}));
   const [recallEdits, setRecallEdits] = useState<RecallEdits>(recallSlice({}));
+  const [sessionEdits, setSessionEdits] = useState<SessionConfigEdits>(sessionConfigSlice({}));
   const [mentalModelsEdits, setMentalModelsEdits] = useState<MentalModelsEdits>(
     mentalModelsSlice({})
   );
-  // The knowledge-page default trigger is edited in its own dialog and saved
+  // The page default trigger is edited in its own dialog and saved
   // from there, apart from the section's Save.
   const [pageTriggerOpen, setPageTriggerOpen] = useState(false);
   const [pageTriggerForm, setPageTriggerForm] = useState<TriggerForm>(() =>
@@ -496,17 +557,21 @@ export function BankConfigView() {
   const [observationsSaving, setObservationsSaving] = useState(false);
   const [reflectSaving, setReflectSaving] = useState(false);
   const [mcpSaving, setMcpSaving] = useState(false);
+  const [knowledgeSaving, setKnowledgeSaving] = useState(false);
   const [geminiSaving, setGeminiSaving] = useState(false);
   const [securityPrivacySaving, setSecurityPrivacySaving] = useState(false);
   const [recallSaving, setRecallSaving] = useState(false);
+  const [sessionSaving, setSessionSaving] = useState(false);
   const [mentalModelsSaving, setMentalModelsSaving] = useState(false);
   const [retainError, setRetainError] = useState<string | null>(null);
   const [observationsError, setObservationsError] = useState<string | null>(null);
   const [reflectError, setReflectError] = useState<string | null>(null);
   const [mcpError, setMcpError] = useState<string | null>(null);
+  const [knowledgeError, setKnowledgeError] = useState<string | null>(null);
   const [geminiError, setGeminiError] = useState<string | null>(null);
   const [securityPrivacyError, setSecurityPrivacyError] = useState<string | null>(null);
   const [recallError, setRecallError] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [mentalModelsError, setMentalModelsError] = useState<string | null>(null);
 
   // Dirty tracking
@@ -527,8 +592,13 @@ export function BankConfigView() {
     [reflectEdits, baseProfile]
   );
   const mcpDirty = useMemo(
-    () => JSON.stringify(mcpEdits) !== JSON.stringify(mcpSlice(baseConfig)),
-    [mcpEdits, baseConfig]
+    () => JSON.stringify(mcpEdits) !== JSON.stringify(mcpSlice(baseConfig, baseOverrides)),
+    [mcpEdits, baseConfig, baseOverrides]
+  );
+  const knowledgeDirty = useMemo(
+    () =>
+      JSON.stringify(knowledgeEdits) !== JSON.stringify(knowledgeSlice(baseConfig, baseOverrides)),
+    [knowledgeEdits, baseConfig, baseOverrides]
   );
   const geminiDirty = useMemo(
     () => JSON.stringify(geminiEdits) !== JSON.stringify(geminiSlice(baseConfig)),
@@ -545,6 +615,10 @@ export function BankConfigView() {
   const recallDirty = useMemo(
     () => JSON.stringify(recallEdits) !== JSON.stringify(recallSlice(baseOverrides)),
     [recallEdits, baseOverrides]
+  );
+  const sessionDirty = useMemo(
+    () => JSON.stringify(sessionEdits) !== JSON.stringify(sessionConfigSlice(baseOverrides)),
+    [sessionEdits, baseOverrides]
   );
   const mentalModelsDirty = useMemo(
     () => JSON.stringify(mentalModelsEdits) !== JSON.stringify(mentalModelsSlice(baseOverrides)),
@@ -577,11 +651,13 @@ export function BankConfigView() {
       setObservationsEdits(observationsSlice(cfg, overrides));
       setReflectEdits(prof);
       setReflectOptionsForm(reflectOptionsSlice(cfg));
-      setMcpEdits(mcpSlice(cfg));
+      setMcpEdits(mcpSlice(cfg, overrides));
+      setKnowledgeEdits(knowledgeSlice(cfg, overrides));
       setGeminiEdits(geminiSlice(cfg));
       setAuditEdits(auditSlice(overrides));
       setDocStorageEdits(docStorageSlice(overrides));
       setRecallEdits(recallSlice(overrides));
+      setSessionEdits(sessionConfigSlice(overrides));
       setMentalModelsEdits(mentalModelsSlice(overrides));
     } catch (err) {
       console.error("Failed to load bank data:", err);
@@ -680,12 +756,49 @@ export function BankConfigView() {
     setMcpSaving(true);
     setMcpError(null);
     try {
-      await client.updateBankConfig(bankId, mcpEdits);
-      setBaseConfig((prev) => ({ ...prev, ...mcpEdits }));
+      const response = await client.updateBankConfig(bankId, mcpEdits);
+      // The resolved zone comes back from the server: a cleared override falls
+      // back to a server default this page does not otherwise know.
+      setBaseConfig((prev) => ({
+        ...prev,
+        mcp_enabled_tools: mcpEdits.mcp_enabled_tools,
+        mcp_server_instructions: response.config?.mcp_server_instructions,
+        default_timezone: response.config?.default_timezone,
+      }));
+      setBaseOverrides((prev) => {
+        const next = { ...prev };
+        if (mcpEdits.mcp_server_instructions === null) delete next.mcp_server_instructions;
+        else next.mcp_server_instructions = mcpEdits.mcp_server_instructions;
+        if (mcpEdits.default_timezone === null) delete next.default_timezone;
+        else next.default_timezone = mcpEdits.default_timezone;
+        return next;
+      });
     } catch (err: any) {
       setMcpError(err.message || t("mcpFailedToSave"));
     } finally {
       setMcpSaving(false);
+    }
+  };
+
+  const saveKnowledge = async () => {
+    if (!bankId) return;
+    setKnowledgeSaving(true);
+    setKnowledgeError(null);
+    try {
+      await client.updateBankConfig(bankId, knowledgeEdits);
+      setBaseConfig((prev) => ({ ...prev, knowledge_banks: knowledgeEdits.knowledge_banks }));
+      setBaseOverrides((prev) => {
+        const next = { ...prev };
+        for (const field of KB_SEARCH_FIELDS) {
+          if (knowledgeEdits[field] === null) delete next[field];
+          else next[field] = knowledgeEdits[field];
+        }
+        return next;
+      });
+    } catch (err: any) {
+      setKnowledgeError(err.message || t("knowledgeFailedToSave"));
+    } finally {
+      setKnowledgeSaving(false);
     }
   };
 
@@ -726,6 +839,28 @@ export function BankConfigView() {
     }
   };
 
+  const saveSessions = async () => {
+    if (!bankId) return;
+    setSessionSaving(true);
+    setSessionError(null);
+    try {
+      // A null clears the bank override server-side, as in the Recall section.
+      await client.updateBankConfig(bankId, { ...sessionEdits });
+      setBaseOverrides((prev) => {
+        const next = { ...prev };
+        for (const [key] of SESSION_CONFIG_FIELDS) {
+          if (sessionEdits[key] === null) delete next[key];
+          else next[key] = sessionEdits[key];
+        }
+        return next;
+      });
+    } catch (err: any) {
+      setSessionError(err.message || t("sessionsFailedToSave"));
+    } finally {
+      setSessionSaving(false);
+    }
+  };
+
   const saveRecall = async () => {
     if (!bankId) return;
     setRecallSaving(true);
@@ -736,12 +871,7 @@ export function BankConfigView() {
       await client.updateBankConfig(bankId, { ...recallEdits });
       setBaseOverrides((prev) => {
         const next = { ...prev };
-        for (const key of [
-          "enable_text_search",
-          "enable_temporal_retrieval",
-          "enable_graph_retrieval",
-          "enable_reranking",
-        ] as const) {
+        for (const [key] of RECALL_FIELDS) {
           if (recallEdits[key] === null) delete next[key];
           else next[key] = recallEdits[key];
         }
@@ -777,7 +907,7 @@ export function BankConfigView() {
   };
 
   const openPageTrigger = () => {
-    setPageTriggerForm(effectivePageTrigger(baseConfig.knowledge_page_default_trigger));
+    setPageTriggerForm(effectivePageTrigger(baseConfig.page_default_trigger));
     setPageTriggerError(null);
     setPageTriggerOpen(true);
   };
@@ -794,12 +924,12 @@ export function BankConfigView() {
     setPageTriggerSaving(true);
     setPageTriggerError(null);
     try {
-      await client.updateBankConfig(bankId, { knowledge_page_default_trigger: trigger });
+      await client.updateBankConfig(bankId, { page_default_trigger: trigger });
       if (reset) {
         await loadAll();
       } else {
-        setBaseConfig((prev) => ({ ...prev, knowledge_page_default_trigger: trigger }));
-        setBaseOverrides((prev) => ({ ...prev, knowledge_page_default_trigger: trigger }));
+        setBaseConfig((prev) => ({ ...prev, page_default_trigger: trigger }));
+        setBaseOverrides((prev) => ({ ...prev, page_default_trigger: trigger }));
       }
       setPageTriggerOpen(false);
     } catch (err: any) {
@@ -828,6 +958,10 @@ export function BankConfigView() {
             ),
           })}
         </p>
+        {/* Directives have their own endpoints, so they stay manageable here. */}
+        <div className="w-full max-w-3xl mt-6 border rounded-lg text-left">
+          <DirectivesRows bankId={bankId} />
+        </div>
       </div>
     );
   }
@@ -961,6 +1095,12 @@ export function BankConfigView() {
               placeholder={t("serverDefault")}
             />
           </FieldRow>
+          <DefaultObservationScopesRow
+            value={observationsEdits.default_observation_scopes}
+            onChange={(next) =>
+              setObservationsEdits((prev) => ({ ...prev, default_observation_scopes: next }))
+            }
+          />
           <ConsolidationStrategiesPanel
             defaults={observationsEdits}
             onDefaultChange={(patch) => setObservationsEdits((prev) => ({ ...prev, ...patch }))}
@@ -1015,7 +1155,7 @@ export function BankConfigView() {
               <ReflectOptionsSummary options={reflectOptionsSlice(baseConfig)} />
             </div>
             <Button variant="outline" size="sm" className="shrink-0" onClick={openReflectOptions}>
-              {t("knowledgePageDefaultTriggerEdit")}
+              {t("pageDefaultTriggerEdit")}
             </Button>
           </div>
           <Dialog
@@ -1080,6 +1220,28 @@ export function BankConfigView() {
                       <SelectItem value="false">{t("reflectObservationsEntitiesOff")}</SelectItem>
                     </SelectContent>
                   </Select>
+                </div>
+                <div className="space-y-2">
+                  <div>
+                    <p className="text-sm font-medium">{t("reflectMentalModelsMaxTokensLabel")}</p>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      {t("reflectMentalModelsMaxTokensDescription")}
+                    </p>
+                  </div>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={reflectOptionsForm.reflect_search_mental_models_max_tokens ?? ""}
+                    onChange={(e) =>
+                      setReflectOptionsForm((prev) => ({
+                        ...prev,
+                        reflect_search_mental_models_max_tokens: e.target.value
+                          ? parseInt(e.target.value, 10)
+                          : null,
+                      }))
+                    }
+                    placeholder={t("serverDefault")}
+                  />
                 </div>
               </div>
               {reflectOptionsError && (
@@ -1146,9 +1308,10 @@ export function BankConfigView() {
             value={reflectEdits.disposition_empathy}
             onChange={(v) => setReflectEdits((prev) => ({ ...prev, disposition_empathy: v }))}
           />
+          {bankId && <DirectivesRows bankId={bankId} />}
         </ConfigSection>
 
-        {/* Mental Models & Knowledge Pages Section */}
+        {/* Mental Models & Pages Section */}
         <ConfigSection
           title={t("mentalModelsTitle")}
           description={t("mentalModelsDescription")}
@@ -1179,24 +1342,22 @@ export function BankConfigView() {
           <div className="px-6 py-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
             <div className="min-w-0 space-y-2">
               <div>
-                <p className="text-sm font-medium">{t("knowledgePageDefaultTriggerLabel")}</p>
+                <p className="text-sm font-medium">{t("pageDefaultTriggerLabel")}</p>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  {t("knowledgePageDefaultTriggerDescription")}
+                  {t("pageDefaultTriggerDescription")}
                 </p>
               </div>
-              <TriggerSummary
-                form={effectivePageTrigger(baseConfig.knowledge_page_default_trigger)}
-              />
+              <TriggerSummary form={effectivePageTrigger(baseConfig.page_default_trigger)} />
             </div>
             <Button variant="outline" size="sm" className="shrink-0" onClick={openPageTrigger}>
-              {t("knowledgePageDefaultTriggerEdit")}
+              {t("pageDefaultTriggerEdit")}
             </Button>
           </div>
           <Dialog open={pageTriggerOpen} onOpenChange={(o) => !o && setPageTriggerOpen(false)}>
             <DialogContent className="sm:max-w-4xl max-h-[90vh] flex flex-col">
               <DialogHeader>
-                <DialogTitle>{t("knowledgePageDefaultTriggerDialogTitle")}</DialogTitle>
-                <DialogDescription>{t("knowledgePageDefaultTriggerDialogHint")}</DialogDescription>
+                <DialogTitle>{t("pageDefaultTriggerDialogTitle")}</DialogTitle>
+                <DialogDescription>{t("pageDefaultTriggerDialogHint")}</DialogDescription>
               </DialogHeader>
               <div className="flex-1 overflow-y-auto px-1.5 py-2">
                 <MentalModelTriggerFields value={pageTriggerForm} onChange={setPageTriggerForm} />
@@ -1209,7 +1370,7 @@ export function BankConfigView() {
               )}
               <DialogFooter className="sm:justify-between">
                 <div>
-                  {baseOverrides.knowledge_page_default_trigger && (
+                  {baseOverrides.page_default_trigger && (
                     <Button
                       variant="ghost"
                       onClick={() => savePageTrigger(true)}
@@ -1243,7 +1404,7 @@ export function BankConfigView() {
           </Dialog>
         </ConfigSection>
 
-        {/* MCP Tools Section */}
+        {/* Memory Bank Section — aliases, bank timezone, MCP tool access */}
         <ConfigSection
           title={t("clientsTitle")}
           description={t("clientsDescription")}
@@ -1253,14 +1414,33 @@ export function BankConfigView() {
           onSave={saveMCP}
         >
           <BankAliasRows bankId={bankId} />
+          <FieldRow label={t("defaultTimezoneLabel")} description={t("defaultTimezoneDescription")}>
+            <Input
+              list="bank-config-timezones"
+              value={mcpEdits.default_timezone ?? ""}
+              onChange={(e) =>
+                setMcpEdits((prev) => ({
+                  ...prev,
+                  default_timezone: e.target.value.trim() || null,
+                }))
+              }
+              placeholder={baseConfig.default_timezone ?? "UTC"}
+            />
+            <datalist id="bank-config-timezones">
+              {Intl.supportedValuesOf("timeZone").map((zone) => (
+                <option key={zone} value={zone} />
+              ))}
+            </datalist>
+          </FieldRow>
           <FieldRow label={t("restrictToolsLabel")} description={t("restrictToolsDescription")}>
             <div className="flex items-center gap-2 justify-end">
               <Switch
                 checked={mcpEdits.mcp_enabled_tools !== null}
                 onCheckedChange={(restricted) =>
-                  setMcpEdits({
+                  setMcpEdits((prev) => ({
+                    ...prev,
                     mcp_enabled_tools: restricted ? [...ALL_TOOLS] : null,
-                  })
+                  }))
                 }
               />
               <Label className="text-xs text-muted-foreground">
@@ -1271,10 +1451,58 @@ export function BankConfigView() {
           {mcpEdits.mcp_enabled_tools !== null && (
             <ToolSelector
               selected={mcpEdits.mcp_enabled_tools}
-              onChange={(tools) => setMcpEdits({ mcp_enabled_tools: tools })}
+              onChange={(tools) => setMcpEdits((prev) => ({ ...prev, mcp_enabled_tools: tools }))}
             />
           )}
+          <TextareaRow
+            label={t("mcpServerInstructionsLabel")}
+            description={t("mcpServerInstructionsDescription")}
+            value={mcpEdits.mcp_server_instructions ?? ""}
+            onChange={(v) =>
+              setMcpEdits((prev) => ({ ...prev, mcp_server_instructions: v || null }))
+            }
+            placeholder={
+              baseConfig.mcp_server_instructions ?? t("mcpServerInstructionsPlaceholder")
+            }
+            rows={4}
+            maxLength={MCP_SERVER_INSTRUCTIONS_MAX_CHARS}
+          />
         </ConfigSection>
+
+        {/* Knowledge Banks Section — the knowledge banks reflect reads, and how it searches them.
+            Only when the feature is on: otherwise these fields are not ours to touch. */}
+        {features?.knowledge_banks && (
+          <ConfigSection
+            title={t("knowledgeSectionTitle")}
+            description={t("knowledgeSectionDescription")}
+            error={knowledgeError}
+            dirty={knowledgeDirty}
+            saving={knowledgeSaving}
+            onSave={saveKnowledge}
+          >
+            <FieldRow
+              label={t("linkedKnowledgeBanksLabel")}
+              description={t("linkedKnowledgeBanksDescription")}
+            >
+              <LinkedKnowledgeBanksPicker
+                value={knowledgeEdits.knowledge_banks ?? []}
+                onChange={(ids) =>
+                  setKnowledgeEdits((prev) => ({
+                    ...prev,
+                    knowledge_banks: ids.length ? ids : null,
+                  }))
+                }
+              />
+            </FieldRow>
+            {knowledgeEdits.knowledge_banks && (
+              <ReflectKbSearchRows
+                values={knowledgeEdits}
+                resolved={baseConfig}
+                onChange={(patch) => setKnowledgeEdits((prev) => ({ ...prev, ...patch }))}
+              />
+            )}
+          </ConfigSection>
+        )}
 
         {/* Security & Privacy Section — audit logging + document-text storage */}
         <ConfigSection
@@ -1358,37 +1586,41 @@ export function BankConfigView() {
           saving={recallSaving}
           onSave={saveRecall}
         >
-          {(
-            [
-              ["enable_text_search", "recallTextSearch"],
-              ["enable_temporal_retrieval", "recallTemporalRetrieval"],
-              ["enable_graph_retrieval", "recallGraphRetrieval"],
-              ["enable_reranking", "recallReranking"],
-            ] as const
-          ).map(([field, key]) => (
-            <FieldRow key={field} label={t(`${key}Label`)} description={t(`${key}Description`)}>
-              {/* Tri-state: inherit the server default, or override per bank. */}
-              <Select
-                value={recallEdits[field] === null ? INHERIT_SENTINEL : String(recallEdits[field])}
-                onValueChange={(v) =>
-                  setRecallEdits({
-                    ...recallEdits,
-                    [field]: v === INHERIT_SENTINEL ? null : v === "true",
-                  })
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={INHERIT_SENTINEL}>{t("recallServerDefault")}</SelectItem>
-                  <SelectItem value="true">{t("enabled")}</SelectItem>
-                  <SelectItem value="false">{t("disabled")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </FieldRow>
+          {RECALL_FIELDS.map(([field, key]) => (
+            <BoolOverrideRow
+              key={field}
+              label={t(`${key}Label`)}
+              description={t(`${key}Description`)}
+              value={recallEdits[field]}
+              onChange={(v) => setRecallEdits({ ...recallEdits, [field]: v })}
+              inherited={field in baseOverrides ? null : !!baseConfig[field]}
+            />
           ))}
         </ConfigSection>
+
+        {/* Sessions Section — defaults for the sessions clients stream into the bank.
+            Only when the feature is on, like the knowledge section above. */}
+        {features?.sessions && (
+          <ConfigSection
+            title={t("sessionsTitle")}
+            description={t("sessionsDescription")}
+            error={sessionError}
+            dirty={sessionDirty}
+            saving={sessionSaving}
+            onSave={saveSessions}
+          >
+            {SESSION_CONFIG_FIELDS.map(([field, key]) => (
+              <BoolOverrideRow
+                key={field}
+                label={t(`${key}Label`)}
+                description={t(`${key}Description`)}
+                value={sessionEdits[field]}
+                onChange={(v) => setSessionEdits({ ...sessionEdits, [field]: v })}
+                inherited={field in baseOverrides ? null : !!baseConfig[field]}
+              />
+            ))}
+          </ConfigSection>
+        )}
 
         {/* Models Section */}
         <ConfigSection
@@ -1465,6 +1697,117 @@ function getExtractionModes(t: (key: string) => string): { value: string; label:
   ];
 }
 const INHERIT_SENTINEL = "__inherit__";
+
+/**
+ * A tri-state on/off field: inherit the server default, or override it for this bank.
+ * `inherited` is the value inherited, or null when the bank overrides it (the server value
+ * is not exposed then).
+ */
+function BoolOverrideRow({
+  label,
+  description,
+  value,
+  onChange,
+  inherited,
+}: {
+  label: string;
+  description: string;
+  value: boolean | null;
+  onChange: (value: boolean | null) => void;
+  inherited: boolean | null;
+}) {
+  const t = useTranslations("bankConfig");
+  return (
+    <FieldRow label={label} description={description}>
+      <Select
+        value={value === null ? INHERIT_SENTINEL : String(value)}
+        onValueChange={(v) => onChange(v === INHERIT_SENTINEL ? null : v === "true")}
+      >
+        <SelectTrigger>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={INHERIT_SENTINEL}>
+            {inherited === null
+              ? t("recallServerDefault")
+              : t("recallServerDefaultState", {
+                  state: inherited ? t("enabled") : t("disabled"),
+                })}
+          </SelectItem>
+          <SelectItem value="true">{t("enabled")}</SelectItem>
+          <SelectItem value="false">{t("disabled")}</SelectItem>
+        </SelectContent>
+      </Select>
+    </FieldRow>
+  );
+}
+
+type KbSearchEdits = Pick<KnowledgeEdits, (typeof KB_SEARCH_FIELDS)[number]>;
+
+/** How reflect searches the linked knowledge banks: each row inherits the server default until set. */
+function ReflectKbSearchRows({
+  values,
+  resolved,
+  onChange,
+}: {
+  values: KbSearchEdits;
+  resolved: Record<string, any>;
+  onChange: (patch: Partial<KbSearchEdits>) => void;
+}) {
+  const t = useTranslations("bankConfig");
+  const mediaTypes: string[] = values.reflect_kb_search_media_types ??
+    resolved.reflect_kb_search_media_types ?? [...KB_MEDIA_TYPES];
+  const toggleMediaType = (type: string, on: boolean) => {
+    const next = KB_MEDIA_TYPES.filter((m) => (m === type ? on : mediaTypes.includes(m)));
+    // Every type ticked is the same as no limit: clear the override rather than pin the list.
+    onChange({
+      reflect_kb_search_media_types: next.length === KB_MEDIA_TYPES.length ? null : next,
+    });
+  };
+  const triState = (field: "reflect_kb_search_apply_tags") => (
+    <Select
+      value={values[field] === null ? INHERIT_SENTINEL : String(values[field])}
+      onValueChange={(v) => onChange({ [field]: v === INHERIT_SENTINEL ? null : v === "true" })}
+    >
+      <SelectTrigger>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value={INHERIT_SENTINEL}>
+          {t("auditServerDefault", {
+            state: resolved[field] === false ? t("disabled") : t("enabled"),
+          })}
+        </SelectItem>
+        <SelectItem value="true">{t("enabled")}</SelectItem>
+        <SelectItem value="false">{t("disabled")}</SelectItem>
+      </SelectContent>
+    </Select>
+  );
+  return (
+    <>
+      <FieldRow
+        label={t("kbSearchMediaTypesLabel")}
+        description={t("kbSearchMediaTypesDescription")}
+      >
+        <div className="flex flex-wrap items-center gap-3 justify-end">
+          {KB_MEDIA_TYPES.map((type) => (
+            <label key={type} className="flex items-center gap-1.5 text-sm">
+              <Checkbox
+                checked={mediaTypes.includes(type)}
+                disabled={mediaTypes.length === 1 && mediaTypes.includes(type)}
+                onCheckedChange={(on) => toggleMediaType(type, on === true)}
+              />
+              {t(`kbMediaType_${type}`)}
+            </label>
+          ))}
+        </div>
+      </FieldRow>
+      <FieldRow label={t("kbSearchApplyTagsLabel")} description={t("kbSearchApplyTagsDescription")}>
+        {triState("reflect_kb_search_apply_tags")}
+      </FieldRow>
+    </>
+  );
+}
 
 function RetainStrategyForm({
   values,
@@ -1788,7 +2131,11 @@ function ToolSelector({
   onChange: (tools: string[]) => void;
 }) {
   const t = useTranslations("bankConfig");
-  const mcpToolGroups = getMcpToolGroups(t);
+  const { features } = useFeatures();
+  // The sessions tools exist only when the server has sessions on (the API hides them otherwise).
+  const mcpToolGroups = getMcpToolGroups(t).filter(
+    (g) => g.key !== "sessions" || features?.sessions
+  );
   const selectedSet = new Set(selected);
 
   const toggleTool = (tool: string) => {
@@ -1874,7 +2221,7 @@ function ToolSelector({
 
 // ─── ConfigSection ────────────────────────────────────────────────────────────
 
-function ConfigSection({
+export function ConfigSection({
   title,
   description,
   children,
@@ -2123,7 +2470,7 @@ function BankAliasRows({ bankId }: { bankId: string | null }) {
 
 // ─── FieldRow (2-column layout for number / select / boolean) ─────────────────
 
-function FieldRow({
+export function FieldRow({
   label,
   description,
   children,
@@ -2154,6 +2501,7 @@ function TextareaRow({
   onChange,
   placeholder,
   rows,
+  maxLength,
   action,
 }: {
   label: string;
@@ -2162,6 +2510,7 @@ function TextareaRow({
   onChange: (v: string) => void;
   placeholder?: string;
   rows?: number;
+  maxLength?: number;
   /** Rendered opposite the label — used by the mission fields for "Preview prompt". */
   action?: React.ReactNode;
 }) {
@@ -2180,10 +2529,82 @@ function TextareaRow({
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
           rows={rows ?? 3}
+          maxLength={maxLength}
           className="font-mono text-sm"
         />
       </div>
     </div>
+  );
+}
+
+// ─── DefaultObservationScopesRow ───────────────────────────────────────────────
+
+const CUSTOM_SCOPES = "custom";
+
+/** The bank's `default_observation_scopes`: a mode, or custom scopes typed one per line.
+ *  Applied at retain to items that send no `observation_scopes` of their own. */
+function DefaultObservationScopesRow({
+  value,
+  onChange,
+}: {
+  value: ObservationScopes | null;
+  onChange: (next: ObservationScopes | null) => void;
+}) {
+  const t = useTranslations("bankConfig");
+  // The text is kept as typed: re-deriving it from the parsed scopes on every keystroke
+  // would eat the comma or newline the user is about to follow with a tag.
+  const [customText, setCustomText] = useState(() =>
+    Array.isArray(value) ? scopesToText(value) : ""
+  );
+  useEffect(() => {
+    if (Array.isArray(value) && JSON.stringify(textToScopes(customText)) !== JSON.stringify(value))
+      setCustomText(scopesToText(value));
+  }, [value]);
+
+  const selected = value === null ? INHERIT_SENTINEL : Array.isArray(value) ? CUSTOM_SCOPES : value;
+  return (
+    <>
+      <FieldRow
+        label={t("defaultObservationScopesLabel")}
+        description={t("defaultObservationScopesDescription")}
+      >
+        <Select
+          value={selected}
+          onValueChange={(v) => {
+            if (v === INHERIT_SENTINEL) onChange(null);
+            else if (v === CUSTOM_SCOPES) onChange(textToScopes(customText));
+            else onChange(v as ObservationScopesMode);
+          }}
+        >
+          <SelectTrigger>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={INHERIT_SENTINEL}>{t("serverDefault")}</SelectItem>
+            {OBSERVATION_SCOPES_MODES.map((mode) => (
+              <SelectItem key={mode} value={mode}>
+                {mode}
+              </SelectItem>
+            ))}
+            <SelectItem value={CUSTOM_SCOPES}>{t("observationScopesCustom")}</SelectItem>
+          </SelectContent>
+        </Select>
+      </FieldRow>
+      {selected === CUSTOM_SCOPES && (
+        <div className="px-6 pb-4">
+          <Textarea
+            value={customText}
+            onChange={(e) => {
+              setCustomText(e.target.value);
+              onChange(textToScopes(e.target.value));
+            }}
+            placeholder={t("observationScopesCustomPlaceholder")}
+            rows={3}
+            className="font-mono text-sm"
+          />
+        </div>
+      )}
+    </>
   );
 }
 

@@ -34,7 +34,10 @@ vi.mock("node:fs", async (importOriginal) => {
 let rawConfig: RawConfig = {};
 vi.mock("./core/config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./core/config")>();
-  return { ...actual, loadConfig: () => actual.resolveConfig(rawConfig) };
+  return {
+    ...actual,
+    loadConfig: () => actual.resolveConfig({ apiToken: "test-key", ...rawConfig }),
+  };
 });
 
 const zcode = HOOK_HARNESSES.zcode;
@@ -196,24 +199,25 @@ describe("ZCode write-back", () => {
  * `journalPrompt` but never reaches that line retains assistant-only sessions with no error.
  */
 describe("ZCode prompt hook", () => {
-  const promptEvent = (prompt: string) =>
+  const promptEvent = (prompt: string, extra: Record<string, unknown> = {}) =>
     JSON.stringify({
       prompt,
       cwd: root,
       session_id: sessionId,
       hook_event_name: "UserPromptSubmit",
+      ...extra,
     });
 
-  const runPrompt = async (prompt: string) => {
-    stdin = promptEvent(prompt);
+  const runPrompt = async (prompt: string, extra: Record<string, unknown> = {}) => {
+    stdin = promptEvent(prompt, extra);
     const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
     try {
       await runHook(zcode.prompt, () => ({
         reflect: async () => "",
         listPages: async () => ({ items: [] }),
-        searchKnowledgePages: async () => [],
+        searchPages: async () => [],
         recallObservations: async () => [],
-        knowledgePagesSupported: false,
+        pagesSupported: false,
       }));
     } finally {
       write.mockRestore();
@@ -293,9 +297,9 @@ describe.each(Object.keys(JOURNAL_REPLY_FIELD))("%s: prompt hook -> Stop hook", 
       await runHook(spec.prompt, () => ({
         reflect: async () => "",
         listPages: async () => ({ items: [] }),
-        searchKnowledgePages: async () => [],
+        searchPages: async () => [],
         recallObservations: async () => [],
-        knowledgePagesSupported: false,
+        pagesSupported: false,
       }));
     } finally {
       write.mockRestore();

@@ -111,6 +111,11 @@ def key_serialization_sql(table: str, alias: str) -> str:
     stops a single claim batch from taking several peers at once, which
     excluding busy keys alone would not prevent.
 
+    An older peer holds the line even while it waits out a retry or deferral
+    (``next_retry_at`` in the future). It used to step aside, so a turn that hit
+    an error landed after every turn sent behind it; now the key waits for it
+    instead, until it runs, fails for good, or is cancelled (#7449).
+
     Rows with a NULL ``serialization_key`` — multi-document batches, and every
     operation whose runs are independent — are unaffected, and keys are
     independent of one another, so this costs no parallelism across a busy bank:
@@ -142,7 +147,6 @@ def key_serialization_sql(table: str, alias: str) -> str:
                   doc_peer.status = 'processing'
                   OR (doc_peer.status = 'pending'
                       AND doc_peer.task_payload IS NOT NULL
-                      AND (doc_peer.next_retry_at IS NULL OR doc_peer.next_retry_at <= NOW())
                       AND (doc_peer.created_at < {alias}.created_at
                            OR (doc_peer.created_at = {alias}.created_at
                                AND doc_peer.operation_id < {alias}.operation_id)))
@@ -457,13 +461,14 @@ class DataAccessOps(ABC):
         sorted_links: list[tuple],
         bank_id: str,
         nil_entity_uuid: str,
-        exists_clause: str,
         chunk_size: int = 5000,
     ) -> None:
         """Bulk insert memory_links with conflict handling.
 
-        PG uses INSERT ... SELECT FROM unnest() with chunking.
-        Non-PG uses executemany.
+        Links whose endpoint unit no longer exists (deleted by a concurrent
+        writer since it was read) are dropped, not raised. PG filters them in
+        one INSERT ... SELECT FROM unnest() per chunk; Oracle inserts one row per
+        statement and lets its immediate FK reject them.
         """
         ...
 
@@ -550,7 +555,7 @@ class DataAccessOps(ABC):
         """Fetch event_date/fact_type for a list of unit IDs.
 
         PG uses ANY($1) array binding.
-        Non-PG queries each unit individually.
+        Oracle sends the same ANY($1), in batches of at most 1000 ids.
         """
         ...
 
@@ -805,8 +810,11 @@ class DataAccessOps(ABC):
         """Insert unit_ids into graph_maintenance_queue, deduplicating on the
         (bank_id, unit_id) primary key.
 
-        Called inside the triggering transaction so enqueue is atomic with
-        the mutation that caused it. Order is unspecified.
+        A unit already queued keeps its ``enqueued_at`` and loses any claim on
+        it (``claimed_at`` cleared), so a worker relinking it right now leaves
+        the row queued for one more pass over the new state. Called inside the
+        triggering transaction so enqueue is atomic with the mutation that
+        caused it.
         """
         ...
 
@@ -817,13 +825,32 @@ class DataAccessOps(ABC):
         table: str,
         bank_id: str,
         limit: int,
+        claimed_at: datetime,
+        stale_before: datetime,
     ) -> list[str]:
-        """Atomically claim a batch of rows from graph_maintenance_queue and
-        remove them from the table.
+        """Claim up to ``limit`` of the oldest queued units by stamping them
+        ``claimed_at``. Rows stay in the queue until
+        :meth:`finish_graph_maintenance_batch`; a claim older than
+        ``stale_before`` (a worker that died) can be taken again.
 
-        Returns the list of ``unit_id`` strings. Empty list when the queue
-        for ``bank_id`` is drained.
+        Run it in a transaction of its own and commit before the relink, so the
+        row locks it takes last milliseconds (#6417).
+
+        Returns the claimed ``unit_id`` strings; empty when nothing is claimable.
         """
+        ...
+
+    @abstractmethod
+    async def finish_graph_maintenance_batch(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        bank_id: str,
+        unit_ids: list[str],
+        claimed_at: datetime,
+    ) -> None:
+        """Delete the claimed rows whose claim is still ``claimed_at``. A row
+        re-queued since the claim lost it and stays queued."""
         ...
 
     @abstractmethod
@@ -833,6 +860,7 @@ class DataAccessOps(ABC):
         queue_table: str,
         entities_table: str,
         ue_table: str,
+        units_table: str,
         bank_id: str,
         unit_ids: list,
     ) -> int:
@@ -846,9 +874,16 @@ class DataAccessOps(ABC):
         triggering transaction and BEFORE the delete or cascade fires, because
         afterwards there is nothing left to read them from.
 
-        Queue rows are locked before entity rows, matching the order
-        :meth:`claim_entity_maintenance_batch` and :meth:`prune_orphan_entities`
-        take them, so a delete cannot cycle against a worker draining the queue.
+        The ``unit_ids`` rows of ``units_table`` are locked, ascending, before
+        the postings are read, and held to commit. Every transaction that
+        removes a memory's postings releases them here first, so a second one
+        retiring or re-editing the same memory waits, then reads what the first
+        left — each posting is debited exactly once (#6229).
+
+        Memory rows are locked first, then queue rows, then entity rows. Queue
+        before entity matches the order :meth:`claim_entity_maintenance_batch`
+        and :meth:`prune_orphan_entities` take them, so a delete cannot cycle
+        against a worker draining the queue.
 
         The count floors at zero. The increment side counts *mentions* while a
         posting is per (unit, entity), so the two disagree by one whenever two
@@ -934,6 +969,16 @@ class DataAccessOps(ABC):
     # -- Task claiming operations ------------------------------------------
 
     @abstractmethod
+    async def fetch_reconcilable_batch_parents(self, conn: DatabaseConnection, table: str) -> list[ResultRow]:
+        """Find pending payload-less batch parents without unfinished same-bank children.
+
+        A pre-filter for the worker's startup recovery, which rechecks each
+        candidate under a row lock: returning a healthy parent costs one wasted
+        transaction, omitting a stranded one leaves it stranded forever.
+        """
+        ...
+
+    @abstractmethod
     async def prune_terminal_operations(
         self,
         conn: DatabaseConnection,
@@ -1017,8 +1062,11 @@ class DataAccessOps(ABC):
         ``SKIP LOCKED`` matters here for liveness, not just speed: a peer some
         other worker is already looking at must never stall this claim.
 
-        Returns rows with operation_id, task_payload and retry_count, ordered by
+        Returns rows with operation_id, task_payload, retry_count and ``ready``
+        (1 when the row is not waiting out a retry or deferral), ordered by
         ``(created_at, operation_id)`` — the order the fold planner requires.
+        Rows that are not ready are returned too, so the caller can stop the fold
+        at the first one instead of folding later turns past it.
         """
         ...
 

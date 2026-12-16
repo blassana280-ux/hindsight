@@ -9,6 +9,19 @@
  *   reflect: POST /v1/default/banks/{bank}/reflect
  */
 
+import { createRequire } from "node:module";
+
+function loadPackageVersion(): string {
+  try {
+    const pkg = createRequire(import.meta.url)("../package.json") as { version?: string };
+    return pkg.version ?? "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+const USER_AGENT = `hindsight-eve/${loadPackageVersion()}`;
+
 export type RecallBudget = "low" | "mid" | "high";
 
 /** One memory returned by recall. The content lives in `text`. */
@@ -62,38 +75,6 @@ export interface ReflectResponse {
   text: string;
 }
 
-/**
- * Markers that fence the recalled-context block injected as a system message.
- * Used by {@link buildRecallMarkdown} (to wrap) and {@link stripSentinelBlocks}
- * (to ensure recalled facts are never re-retained).
- */
-export const SENTINEL_OPEN = "<!-- hindsight:recalled-context -->";
-export const SENTINEL_CLOSE = "<!-- /hindsight:recalled-context -->";
-
-const SENTINEL_RE = new RegExp(`${SENTINEL_OPEN}[\\s\\S]*?${SENTINEL_CLOSE}`, "g");
-
-/** Remove any injected recalled-context block from text (defensive de-dup guard). */
-export function stripSentinelBlocks(text: string): string {
-  return text.replace(SENTINEL_RE, "").trim();
-}
-
-/**
- * Render recalled memories as a system-message markdown block, fenced with the
- * sentinel markers so the retain side can recognize and exclude it.
- */
-export function buildRecallMarkdown(results: readonly RecallResult[]): string {
-  if (results.length === 0) return "";
-  const lines = results.map((r) => `- ${r.text}`).join("\n");
-  return [
-    SENTINEL_OPEN,
-    "## What you already know about this user (from long-term memory)",
-    "Use this context to tailor your response. Do not repeat it back verbatim.",
-    "",
-    lines,
-    SENTINEL_CLOSE,
-  ].join("\n");
-}
-
 /** A non-2xx response, with the status so callers can special-case it. */
 export class HindsightHttpError extends Error {
   readonly status: number;
@@ -120,7 +101,10 @@ export class HindsightRestClient {
   }
 
   private headers(): Record<string, string> {
-    const h: Record<string, string> = { "Content-Type": "application/json" };
+    const h: Record<string, string> = {
+      "Content-Type": "application/json",
+      "User-Agent": USER_AGENT,
+    };
     if (this.token) h["Authorization"] = `Bearer ${this.token}`;
     return h;
   }

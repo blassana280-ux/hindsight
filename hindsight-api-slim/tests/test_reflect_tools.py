@@ -46,6 +46,9 @@ class _FakeReflectConnection:
                     "fact_type": "experience",
                     "context": "preference",
                     "tags": [],
+                    "occurred_start": None,
+                    "occurred_end": None,
+                    "mentioned_at": None,
                 }
             ]
 
@@ -98,6 +101,9 @@ class _FakeMultiMemoryConnection:
                     "fact_type": "experience",
                     "context": "preference",
                     "tags": [],
+                    "occurred_start": None,
+                    "occurred_end": None,
+                    "mentioned_at": None,
                 }
                 for memory_id in requested
                 if memory_id in self.texts
@@ -117,11 +123,13 @@ async def test_tool_search_mental_models_exact_empty_scope_selects_global_models
     """An exact empty scope must exclude tagged mental models."""
     conn = MagicMock()
     conn.fetch = AsyncMock(return_value=[])
+    # AsyncMock, not MagicMock: the tool awaits the engine's ranking and its batched
+    # staleness check.
+    engine = AsyncMock()
+    engine._rank_mental_models = AsyncMock(return_value=[])
 
     result = await tool_search_mental_models(
-        # AsyncMock, not MagicMock: the tool awaits the engine's batched staleness
-        # check for whatever rows come back, including none.
-        memory_engine=AsyncMock(),
+        memory_engine=engine,
         conn=conn,
         bank_id="test-global-mental-model-scope",
         query="global summary",
@@ -130,11 +138,9 @@ async def test_tool_search_mental_models_exact_empty_scope_selects_global_models
         tags_match="exact",
     )
 
-    fetch_call = conn.fetch.await_args
-    assert fetch_call is not None
-    query, *args = fetch_call.args
-    assert "(tags IS NULL OR tags = '{}')" in re.sub(r"\s+", " ", query).strip()
-    assert args == ["test-global-mental-model-scope", "[0.1, 0.2]", 5]
+    # The scope reaches the ranking, and renders as "untagged only".
+    tag_filter = engine._rank_mental_models.await_args.kwargs["tag_filter"]
+    assert "(tags IS NULL OR tags = '{}')" in tag_filter.clause(3).sql
     assert result["mental_models"] == []
 
 
@@ -487,7 +493,7 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
             _LIMITS,
             _CEILING,
         )
-        == "(query='deployment failures', max_tokens=5000)"
+        == "(query_length=19, max_tokens=5000)"
     )
 
     assert (
@@ -497,7 +503,7 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
             _LIMITS,
             _CEILING,
         )
-        == "(query='deployment failures', max_tokens=invalid:'bogus', max_chunk_tokens=1000)"
+        == "(query_length=19, max_tokens=invalid:'bogus', max_chunk_tokens=1000)"
     )
 
     assert (
@@ -507,7 +513,7 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
             _LIMITS,
             _CEILING,
         )
-        == "(query='deployment failures', max_tokens=invalid:inf)"
+        == "(query_length=19, max_tokens=invalid:inf)"
     )
 
     assert (
@@ -517,7 +523,7 @@ def test_summarize_input_never_raises_for_invalid_tool_limit_strings() -> None:
             _LIMITS,
             _CEILING,
         )
-        == "(query='', max_tokens=5000)"
+        == "(query_length=0, max_tokens=5000)"
     )
 
 
@@ -664,7 +670,7 @@ def test_configured_default_above_the_ceiling_is_honoured() -> None:
     )
     assert (
         _summarize_input("recall", {"query": "q"}, limits, _CEILING)
-        == "(query='q', max_tokens=40000, max_chunk_tokens=1000)"
+        == "(query_length=1, max_tokens=40000, max_chunk_tokens=1000)"
     )
 
 
@@ -687,3 +693,104 @@ def test_ceiling_shares_the_remaining_context_budget(remaining, calls, expected)
     split-synthesis path.
     """
     assert _resolve_tool_arg_ceiling(remaining, calls) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_ids", [True, None, 3])
+async def test_expand_with_non_list_memory_ids_is_a_tool_error(bad_ids) -> None:
+    """A non-list memory_ids is a tool error the model can retry, not a failed reflect (#5953)."""
+    args = {"memory_ids": bad_ids, "depth": "chunk"}
+    result = await _execute_tool(
+        "expand",
+        args,
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        _unexpected_tool_call,
+        _unexpected_tool_call,
+        _unexpected_tool_call,
+        _LIMITS,
+        _CEILING,
+    )
+
+    assert result == {"error": "expand requires memory_ids"}
+    assert _summarize_input("expand", args, _LIMITS, _CEILING) == "(memory_ids=[0 ids], depth=chunk)"
+
+
+@pytest.mark.asyncio
+async def test_expand_with_a_bare_string_memory_id_expands_that_id() -> None:
+    captured: dict[str, object] = {}
+
+    async def expand(memory_ids: list[str], depth: str) -> dict[str, object]:
+        captured["memory_ids"] = memory_ids
+        return {"results": []}
+
+    await _execute_tool(
+        "expand",
+        {"memory_ids": "mem-1"},
+        _unexpected_tool_call,
+        _unexpected_tool_call,  # read_mental_models
+        _unexpected_tool_call,
+        _unexpected_tool_call,
+        expand,
+        _LIMITS,
+        _CEILING,
+    )
+
+    assert captured == {"memory_ids": ["mem-1"]}
+
+
+@pytest.mark.asyncio
+async def test_tool_search_mental_models_honours_the_keyword_switch_and_clamps_the_limit() -> None:
+    """A bank that turned keyword search off gets a vector-only ranking in reflect too, and the
+    model-chosen ``max_results`` is held to the page search API's 1-50 range."""
+    conn = MagicMock()
+    conn.fetch = AsyncMock(return_value=[])
+    engine = AsyncMock()
+    engine._rank_mental_models = AsyncMock(return_value=[])
+
+    await tool_search_mental_models(
+        memory_engine=engine,
+        conn=conn,
+        bank_id="b",
+        query="q",
+        query_embedding=[0.1],
+        max_results=500,
+        enable_text_search=False,
+    )
+
+    kwargs = engine._rank_mental_models.await_args.kwargs
+    assert kwargs["enable_text_search"] is False
+    assert kwargs["limit"] == 50
+    assert kwargs["conn"] is conn
+
+
+@pytest.mark.asyncio
+async def test_rank_mental_models_hands_the_tag_scope_to_an_external_store() -> None:
+    """A store-owned bank gets the tag scope inside its search, so out-of-scope pages never
+    take a ranked slot (Postgres re-applies it at hydration, but only to what came back)."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from hindsight_api.engine.memory_engine import MemoryEngine, PageTagFilter
+    from hindsight_api.engine.search.tags import TagGroupLeaf
+
+    store = MagicMock()
+    store.store_owned_for = MagicMock(return_value=True)
+    store.search_pages = AsyncMock(return_value=[])
+    groups = [TagGroupLeaf(tags=["team"], match="any")]
+    with patch("hindsight_api.engine.memories.get_memories", return_value=store):
+        await MemoryEngine._rank_mental_models(
+            SimpleNamespace(),  # type: ignore[arg-type]
+            "b",
+            "q",
+            [0.1],
+            limit=5,
+            tag_filter=PageTagFilter(tags=["user_a"], tags_match="all_strict", tag_groups=groups),
+            pages_only=False,
+            enable_text_search=True,
+        )
+
+    kwargs = store.search_pages.await_args.kwargs
+    assert kwargs["tags"] == ["user_a"]
+    assert kwargs["tags_match"] == "all_strict"
+    assert kwargs["tag_groups"] == groups

@@ -27,6 +27,7 @@ TEXT_IN_PROVIDERS = [
     ("openai", {"HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY": "sk-test"}, "OpenAIEmbeddings"),
     ("openrouter", {"HINDSIGHT_API_EMBEDDINGS_OPENROUTER_API_KEY": "sk-or-test"}, "OpenAIEmbeddings"),
     ("requesty", {"HINDSIGHT_API_EMBEDDINGS_REQUESTY_API_KEY": "sk-req-test"}, "OpenAIEmbeddings"),
+    ("hindsight", {"HINDSIGHT_API_EMBEDDINGS_HINDSIGHT_API_KEY": "hsk_test"}, "OpenAIEmbeddings"),
     ("litellm", {}, "LiteLLMEmbeddings"),
     ("litellm-sdk", {}, "LiteLLMSDKEmbeddings"),
 ]
@@ -45,6 +46,7 @@ def setup_test_env():
         "HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY",
         "HINDSIGHT_API_EMBEDDINGS_OPENROUTER_API_KEY",
         "HINDSIGHT_API_EMBEDDINGS_REQUESTY_API_KEY",
+        "HINDSIGHT_API_EMBEDDINGS_HINDSIGHT_API_KEY",
         "HINDSIGHT_API_EMBEDDINGS_ZEROENTROPY_API_KEY",
         "HINDSIGHT_API_LLM_API_KEY",
         "HINDSIGHT_API_LLM_PROVIDER",
@@ -169,7 +171,7 @@ def test_openai_codex_provider_receives_configured_prefixes(tmp_path, monkeypatc
 
 def test_local_provider_ignores_the_prefixes():
     """`local` applies the model's own prompts, so a client-side prefix would double up."""
-    from hindsight_api.engine.embeddings import LocalSTEmbeddings, create_embeddings_from_env
+    from hindsight_api.engine.embeddings import create_embeddings_from_env
 
     os.environ["HINDSIGHT_API_LLM_PROVIDER"] = "mock"
     os.environ["HINDSIGHT_API_EMBEDDINGS_PROVIDER"] = "local"
@@ -177,7 +179,8 @@ def test_local_provider_ignores_the_prefixes():
     os.environ["HINDSIGHT_API_EMBEDDINGS_PASSAGE_PREFIX"] = "passage: "
 
     embeddings = create_embeddings_from_env()
-    assert isinstance(embeddings, LocalSTEmbeddings)
+    # In-process or via the shared model server (engine/shared_models.py), it is `local`.
+    assert embeddings.provider_name == "local"
     assert embeddings.query_prefix == ""
     assert embeddings.passage_prefix == ""
 
@@ -289,3 +292,14 @@ async def test_tei_sends_prefixed_inputs_to_the_embed_endpoint():
         await emb.encode_documents(["here."])
 
     assert sent == [["query: where?"], ["passage: here."]]
+
+
+@pytest.mark.asyncio
+async def test_openai_embeddings_send_hindsight_user_agent():
+    """Embedding requests carry the same transport identity as LLM requests (#5942)."""
+    from hindsight_api.engine.embeddings import OpenAIEmbeddings
+    from hindsight_api.engine.providers.openai_compatible_headers import OPENAI_COMPATIBLE_USER_AGENT
+
+    emb = OpenAIEmbeddings(api_key="sk-test", model="text-embedding-3-small", base_url="http://gw.local/v1")
+    await emb.initialize()
+    assert emb._loop_client().default_headers["User-Agent"] == OPENAI_COMPATIBLE_USER_AGENT

@@ -25,9 +25,10 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from ..db.ops_postgresql import PostgreSQLOps
 from ..retain.types import EmbeddingLike, EntityResolutionResult
 from ..schema import fq_store_table, fq_store_table_explicit
 from ..search.tags import TagGroup, TagsMatch
@@ -35,10 +36,14 @@ from .base import (
     AttachmentRef,
     BankContentCounts,
     DeletedDocument,
+    DeletedDocuments,
     DeletePredicate,
     DocumentBase,
     DocumentChunkState,
+    DocumentCursor,
+    DocumentSelector,
     DocumentSourceUnits,
+    DocumentsSourceUnits,
     DocumentTags,
     EntityPrunePassResult,
     EntityResolverHandle,
@@ -51,8 +56,11 @@ from .base import (
     RecallArms,
     RelabelResult,
     RelinkPassResult,
+    RetagResult,
+    RetainLinkCounts,
     ScanPage,
     SemanticBm25Result,
+    StatsSummaryAggregates,
     StoredMemory,
     TypedMemoryScope,
 )
@@ -456,6 +464,13 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_ids=unit_ids, when=when, failed=failed
         )
 
+    async def record_consolidation_outage(
+        self, *, conn, fq_table, bank_id: str, unit_id: str, now: datetime, min_interval: timedelta
+    ) -> int:
+        return await reads.record_consolidation_outage(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_id=unit_id, now=now, min_interval=min_interval
+        )
+
     async def any_memory_updated_since(
         self,
         *,
@@ -491,6 +506,9 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, scopes=scopes
         )
 
+    async def open_writes_floor(self, *, conn) -> datetime | None:
+        return await reads.open_writes_floor(conn=conn)
+
     async def newest_memory_updated_at(
         self,
         *,
@@ -516,6 +534,33 @@ class PostgresMemories(MemoriesExtension):
             tag_groups=tag_groups,
         )
 
+    async def memories_updated_between(
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        until: datetime,
+        since: datetime,
+        limit: int,
+        fact_types: list[str] | None = None,
+        tags: list[str] | None = None,
+        tags_match: TagsMatch = "any",
+        tag_groups: list | None = None,
+    ) -> list[StoredMemory] | None:
+        return await reads.memories_updated_between(
+            conn=conn,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            until=until,
+            since=since,
+            limit=limit,
+            fact_types=fact_types,
+            tags=tags,
+            tags_match=tags_match,
+            tag_groups=tag_groups,
+        )
+
     async def latest_memory_write_at(self, *, conn, fq_table, bank_id: str) -> datetime | None:
         return await reads.latest_memory_write_at(conn=conn, fq_table=fq_store_table, bank_id=bank_id)
 
@@ -526,6 +571,9 @@ class PostgresMemories(MemoriesExtension):
 
     async def consolidation_freshness(self, *, conn, fq_table, bank_id: str) -> dict[str, Any]:
         return await counts.consolidation_freshness(conn=conn, fq_table=fq_store_table, bank_id=bank_id)
+
+    async def has_pending_consolidation(self, *, conn, fq_table, bank_id: str) -> bool:
+        return await counts.has_pending_consolidation(conn=conn, fq_table=fq_store_table, bank_id=bank_id)
 
     async def document_memory_counts(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> dict[str, int]:
         return await counts.document_memory_counts(
@@ -553,6 +601,27 @@ class PostgresMemories(MemoriesExtension):
             time_field=time_field,
             trunc=trunc,
             since=since,
+            tag_groups=tag_groups,
+        )
+
+    async def stats_summary(
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        start: datetime,
+        end: datetime,
+        entity_limit: int,
+        tag_groups: list[TagGroup] | None = None,
+    ) -> StatsSummaryAggregates:
+        return await counts.stats_summary(
+            conn=conn,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            start=start,
+            end=end,
+            entity_limit=entity_limit,
             tag_groups=tag_groups,
         )
 
@@ -925,10 +994,47 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, ops=ops, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id, unit_ids=unit_ids
         )
 
-    async def current_document_tags(self, *, conn, fq_table, bank_id: str, document_id: str) -> DocumentTags:
-        return await documents.current_document_tags(
-            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id
+    async def select_document_ids(self, *, conn, fq_table, bank_id: str, selector: DocumentSelector) -> list[str]:
+        return await documents.select_document_ids(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, selector=selector
         )
+
+    async def lock_document_rows(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> None:
+        await documents.lock_document_rows(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_ids=document_ids
+        )
+
+    async def documents_source_units(
+        self, *, conn, fq_table, bank_id: str, document_ids: list[str]
+    ) -> DocumentsSourceUnits:
+        return await documents.documents_source_units(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_ids=document_ids
+        )
+
+    async def delete_documents_rows(
+        self, *, conn, ops, fq_table, bank_id: str, document_ids: list[str], unit_ids: list[str]
+    ) -> DeletedDocuments:
+        return await documents.delete_documents_rows(
+            conn=conn,
+            ops=ops,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            document_ids=document_ids,
+            unit_ids=unit_ids,
+        )
+
+    async def current_document_tags(
+        self, *, conn, fq_table, bank_id: str, document_id: str, for_update: bool = False
+    ) -> DocumentTags:
+        return await documents.current_document_tags(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id, for_update=for_update
+        )
+
+    async def existing_documents_tags(
+        self, *, conn, fq_table, bank_id: str, document_ids: list[str]
+    ) -> dict[str, list[str] | None]:
+        # A `documents` row always has tags (NULL reads as []), so found-without-tags never occurs.
+        return dict(await self.documents_tags(conn=conn, fq_table=fq_table, bank_id=bank_id, document_ids=document_ids))
 
     async def documents_tags(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> dict[str, list[str]]:
         return await documents.documents_tags(
@@ -936,11 +1042,24 @@ class PostgresMemories(MemoriesExtension):
         )
 
     async def update_document_tags(
-        self, *, conn, fq_table, bank_id: str, document_id: str, tags: list[str] | None, found: bool
+        self,
+        *,
+        conn,
+        fq_table,
+        bank_id: str,
+        document_id: str,
+        tags: list[str] | None,
+        found: bool,
+        observation_scopes: list | str | None = None,
     ) -> bool:
         """``found`` is not needed: the UPDATE's RETURNING says whether the row exists."""
         return await documents.update_document_tags(
-            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id, tags=tags
+            conn=conn,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            document_id=document_id,
+            tags=tags,
+            observation_scopes=observation_scopes,
         )
 
     async def retag_document_memories(
@@ -951,10 +1070,10 @@ class PostgresMemories(MemoriesExtension):
         fq_table,
         bank_id: str,
         document_id: str,
-        tags: list[str],
+        tags: list[str] | None,
         retagged: Callable[[list[str] | None], list[str]],
         rescoped: Callable[[Any], str | None],
-    ) -> int:
+    ) -> RetagResult:
         return await documents.retag_document_memories(
             conn=conn,
             ops=ops,
@@ -981,6 +1100,7 @@ class PostgresMemories(MemoriesExtension):
         end_date: datetime | None,
         limit: int,
         offset: int,
+        cursor: DocumentCursor | None = None,
     ) -> dict:
         return await documents.list_documents(
             backend=backend,
@@ -995,6 +1115,7 @@ class PostgresMemories(MemoriesExtension):
             end_date=end_date,
             limit=limit,
             offset=offset,
+            cursor=cursor,
         )
 
     async def get_chunk_row(self, *, conn, fq_table, bank_id: str | None, chunk_id: str) -> Mapping[str, Any] | None:
@@ -1154,6 +1275,9 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id
         )
 
+    async def lock_document_row(self, *, conn, fq_table, bank_id: str, document_id: str) -> None:
+        await pg_retain.lock_document_hash(conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id)
+
     async def lock_document_hash(self, *, conn, fq_table, bank_id: str, document_id: str) -> str | None:
         return await pg_retain.lock_document_hash(
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id
@@ -1166,9 +1290,11 @@ class PostgresMemories(MemoriesExtension):
             pool=backend, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id, include_text=include_text
         )
 
-    async def load_existing_chunks(self, *, conn, fq_table, bank_id: str, document_id: str) -> list[ExistingChunk]:
+    async def load_existing_chunks(
+        self, *, conn, fq_table, bank_id: str, document_id: str, chunk_indices: list[int] | None = None
+    ) -> list[ExistingChunk]:
         return await pg_retain.load_existing_chunks(
-            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id, chunk_indices=chunk_indices
         )
 
     async def current_document_hash(self, *, backend, fq_table, bank_id: str, document_id: str) -> str | None:
@@ -1393,10 +1519,7 @@ class PostgresMemories(MemoriesExtension):
             log_buffer=log_buffer,
         )
 
-    async def create_temporal_links(self, *, conn, ops, bank_id: str, unit_ids: list[str]) -> int:
-        return await pg_links.create_temporal_links_batch_per_fact(conn, bank_id, unit_ids, log_buffer=[], ops=ops)
-
-    async def create_semantic_links(
+    async def create_retain_links(
         self,
         *,
         conn,
@@ -1404,24 +1527,20 @@ class PostgresMemories(MemoriesExtension):
         bank_id: str,
         unit_ids: list[str],
         embeddings: Sequence[EmbeddingLike],
-        threshold: float,
-        pre_computed_ann_links: list[tuple] | None = None,
-    ) -> int:
-        return await pg_links.create_semantic_links_batch(
+        semantic_threshold: float | None,
+        pre_computed_ann_links: list[tuple] | None,
+        causal_relations_per_fact: list[list[CausalRelation]],
+    ) -> RetainLinkCounts:
+        return await pg_links.create_retain_links(
             conn,
             bank_id,
             unit_ids,
-            embeddings,
-            threshold=threshold,
-            log_buffer=[],
+            embeddings=embeddings,
+            semantic_threshold=semantic_threshold,
             pre_computed_ann_links=pre_computed_ann_links,
+            causal_relations_per_fact=causal_relations_per_fact,
             ops=ops,
         )
-
-    async def create_causal_links(
-        self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
-    ) -> int:
-        return await pg_links.create_causal_links_batch(conn, bank_id, unit_ids, causal_relations_per_fact, ops=ops)
 
     async def restore_legacy_causal_links(
         self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
@@ -1440,14 +1559,21 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_ids=unit_ids
         )
 
+    async def lock_consolidation_write_set(
+        self, *, conn, fq_table, bank_id: str, fact_ids: list[str], observation_ids: list[str]
+    ) -> None:
+        await pg_consolidation.lock_consolidation_write_set(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, fact_ids=fact_ids, observation_ids=observation_ids
+        )
+
+    async def lock_observation_tags(self, *, conn, fq_table, bank_id: str, observation_id: str) -> list[str] | None:
+        return await pg_consolidation.lock_observation_tags(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, observation_id=observation_id
+        )
+
     async def memories_changed_since(self, *, conn, fq_table, bank_id: str, read_at: dict[str, datetime]) -> list[str]:
         return await pg_consolidation.memories_changed_since(
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, read_at=read_at
-        )
-
-    async def any_memory_exists(self, *, conn, fq_table, bank_id: str, unit_ids: list[uuid.UUID]) -> bool:
-        return await pg_consolidation.any_memory_exists(
-            conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_ids=unit_ids
         )
 
     async def count_observations_with_tags(self, *, conn, fq_table, bank_id: str, tags: list[str]) -> int:
@@ -1625,11 +1751,21 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_index=unit_index
         )
 
-    async def dump_entity_maintenance_queue(self, *, conn, fq_table, bank_id: str) -> list[dict]:
-        return await pg_transfer.dump_entity_maintenance_queue(conn=conn, fq_table=fq_store_table, bank_id=bank_id)
+    async def iter_entity_maintenance_queue(
+        self, *, backend, fq_table, bank_id: str, page_size: int
+    ) -> AsyncIterator[list[dict]]:
+        async for page in pg_transfer.iter_entity_maintenance_queue(
+            backend=backend, fq_table=fq_store_table, bank_id=bank_id, page_size=page_size
+        ):
+            yield page
 
-    async def dump_archived_memories(self, *, conn, fq_table, bank_id: str) -> list[dict]:
-        return await pg_transfer.dump_archived_memories(conn=conn, fq_table=fq_store_table, bank_id=bank_id)
+    async def iter_archived_memories(
+        self, *, backend, fq_table, bank_id: str, page_size: int
+    ) -> AsyncIterator[list[dict]]:
+        async for page in pg_transfer.iter_archived_memories(
+            backend=backend, fq_table=fq_store_table, bank_id=bank_id, page_size=page_size
+        ):
+            yield page
 
     async def restore_archived_memories(
         self,
@@ -1760,6 +1896,23 @@ class PostgresMemories(MemoriesExtension):
             bank_id=bank_id,
             old_key=old_key,
             new_key=new_key,
+        )
+
+    async def admin_sweep_orphan_observations(self, *, conn, schema: str, bank_id: str, dry_run: bool) -> int:
+        """Delete the bank's observations citing a missing source (repair-bank); how many."""
+        return await pg_admin.sweep_orphan_observations(
+            conn=conn,
+            ops=PostgreSQLOps(),
+            fq_table_explicit=fq_store_table_explicit,
+            schema=schema,
+            bank_id=bank_id,
+            dry_run=dry_run,
+        )
+
+    async def admin_rebuild_observation_search_vectors(self, *, conn, schema: str, bank_id: str, dry_run: bool) -> int:
+        """Re-tokenize the bank's observation keyword index from its text (repair-bank); how many."""
+        return await pg_admin.rebuild_observation_search_vectors(
+            conn=conn, fq_table_explicit=fq_store_table_explicit, schema=schema, bank_id=bank_id, dry_run=dry_run
         )
 
 

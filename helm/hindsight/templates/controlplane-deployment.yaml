@@ -6,6 +6,9 @@ metadata:
   labels:
     {{- include "hindsight.controlPlane.labels" . | nindent 4 }}
 spec:
+  {{- with include "hindsight.revisionHistoryLimit" (dict "local" .Values.controlPlane.revisionHistoryLimit "root" .) }}
+  {{ . }}
+  {{- end }}
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.controlPlane.replicaCount }}
   {{- end }}
@@ -81,6 +84,10 @@ spec:
       {{- with (.Values.controlPlane.affinity | default .Values.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (.Values.controlPlane.topologySpreadConstraints | default .Values.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "hindsight.topologySpreadConstraints" (dict "constraints" . "selectorLabels" (include "hindsight.controlPlane.selectorLabels" $)) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

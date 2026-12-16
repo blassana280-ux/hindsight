@@ -29,7 +29,12 @@ _BANK_PREFIX = "/v1/default/banks/{bank_id}"
 
 # Query params without which a route is a 422 before it ever reaches the handler.
 _REQUIRED_PARAMS: dict[str, dict[str, str]] = {
+    "/pages/search": {"q": "anything"},
+    # Deprecated path of /pages/search, removed in 2.x.
     "/knowledge-base/search": {"q": "anything"},
+    "/mental-models/search": {"q": "anything"},
+    "/sessions/search": {"q": "anything"},
+    "/stats/summary": {"start_date": "2026-01-01T00:00:00Z", "end_date": "2027-01-01T00:00:00Z"},
 }
 
 # Bank-scoped GETs deliberately outside this contract.
@@ -66,8 +71,14 @@ def _bank_scoped_read_paths(app) -> list[str]:
 
 
 @pytest.fixture
-def app(memory):
-    return create_app(memory, initialize_memory=False)
+def app(memory, monkeypatch):
+    # Session routes are scanned too: they are off by default until launched.
+    from hindsight_api.config import clear_config_cache
+
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_SESSIONS", "true")
+    clear_config_cache()
+    yield create_app(memory, initialize_memory=False)
+    clear_config_cache()
 
 
 @pytest_asyncio.fixture

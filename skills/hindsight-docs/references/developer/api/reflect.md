@@ -92,7 +92,7 @@ client.MemoryAPI.Reflect(ctx, "my-bank").
 
 ### max_tokens
 
-Limits the length of the final generated response. Defaults to `4096`. This does not affect how much the agent can retrieve during the agentic loop — only the final answer length.
+Limits the length of the final generated response. Defaults to `4096`. An answer that runs over is shortened by one more LLM call, which is given the question so it keeps what was asked. This does not affect how much the agent can retrieve during the agentic loop — only the final answer length.
 
 ### response_schema
 
@@ -416,17 +416,111 @@ canonical "Robert Smith"), but they can be more than half the serialized tool
 payload; setting `false` keeps the same observations and ranking with a much
 smaller context. Defaults to `true`.
 
-Both options can be defaulted for a whole bank with the
+### reflect_search_mental_models_max_tokens
+
+Token budget for the mental models (pages) that the agent's
+`search_mental_models` tool returns in full, packed in rank order. The
+best-ranked page always comes back in full, even when it alone is over the
+budget; the others that do not fit come back as a short snippet, and the model
+can open them with `read_mental_models`. Raise it for banks with long pages or
+answers spread across several pages; lower it to cut the reflect context.
+Defaults to `16000`.
+
+All three options can be defaulted for a whole bank with the
 `reflect_default_options` config key (see
 [Configuration](../configuration.md)); an explicit value on the request always
 wins. A mental-model refresh is configured separately and does **not** read
 `reflect_default_options` — set the trigger's fields of the same name, or the
-bank's `knowledge_page_default_trigger`, instead (see
-[Mental Models](./mental-models.md)).
+bank's `page_default_trigger`, instead (see
+[Mental Models](./mental-models.md)). A refresh always gets only the
+best-ranked page in full and the others as snippets, to keep its cost down.
+
+### abstain
+
+Allow an empty answer. For a caller that acts on any text it gets back — a memory
+watcher beside a coding agent, asking at every step whether memory holds something
+the agent must hear — "nothing applies" has to be silence, not a sentence. With
+`abstain: true`, when memory holds nothing that answers the query the response has
+an empty `text` and `abstained: true`, instead of reflect searching on or failing.
+
+With a decision model set up for reflect, the check costs no LLM call on most
+requests: after the first search the decision model is asked the query itself,
+about the request's `context`, over the best memories found ("which of these does
+the answer depend on, or none?"). A likely "none" returns at once; otherwise one
+short LLM call answers from only the memories it picked, and may still answer
+nothing. So word the query as the question to decide ("does my change go against
+a recorded decision?") and put what it is about in `context`. Without a decision
+model, reflect runs as usual and a "nothing found" answer comes back empty.
+`based_on` (with `include.facts`) names the memory an answer came from.
+
+### Python
+
+```python
+# Ask a question that may need no answer: an empty text means memory has nothing to say.
+response = client.reflect(
+    bank_id="my-bank",
+    query="Does my change go against a recorded decision about Alice's role? If so, say which, briefly.",
+    context="I am updating the team page to list Alice as a junior engineer.",
+    abstain=True,
+)
+if response.abstained:
+    print("nothing to say")
+else:
+    print(response.text)
+```
+
+### Node.js
+
+```javascript
+// Ask a question that may need no answer: an empty text means memory has nothing to say.
+const watchResponse = await client.reflect(
+    'my-bank',
+    "Does my change go against a recorded decision about Alice's role? If so, say which, briefly.",
+    {
+        context: 'I am updating the team page to list Alice as a junior engineer.',
+        abstain: true,
+    }
+);
+console.log(watchResponse.abstained ? 'nothing to say' : watchResponse.text);
+```
+
+### CLI
+
+```bash
+# Ask a question that may need no answer: with --abstain an empty text means memory has nothing to say.
+hindsight memory reflect my-bank \
+  "Does my change go against a recorded decision about Alice's role? If so, say which, briefly." \
+  --context "I am updating the team page to list Alice as a junior engineer." \
+  --abstain
+```
+
+### Go
+
+```go
+// Ask a question that may need no answer: an empty text means memory has nothing to say.
+abstain := true
+abstainContext := "I am updating the team page to list Alice as a junior engineer."
+abstainResponse, _, _ := client.MemoryAPI.Reflect(ctx, "my-bank").
+	ReflectRequest(hindsight.ReflectRequest{
+		Query:   "Does my change go against a recorded decision about Alice's role? If so, say which, briefly.",
+		Context: *hindsight.NewNullableString(&abstainContext),
+		Abstain: &abstain,
+	}).Execute()
+if abstainResponse.GetAbstained() {
+	fmt.Println("nothing to say")
+} else {
+	fmt.Println(abstainResponse.GetText())
+}
+```
 
 ---
 
 ## Response
+
+### abstained
+
+`true` when the request set `abstain` and memory held nothing that answers it;
+`text` is then empty. Always `false` otherwise.
 
 ### text
 
@@ -456,16 +550,16 @@ Token usage for all LLM calls made during the agentic loop: `input_tokens`, `out
 
 The full execution log of the agentic loop. Only present when `include.tool_calls` was enabled. Contains:
 
-- `tool_calls` — each tool invocation with `tool` name (`lookup`, `recall`, `learn`, `expand`), `input`, `output` (if `output: true`), `duration_ms`, and `iteration` number.
-- `llm_calls` — each LLM call with `scope` (e.g., `"agent_1"`, `"final"`) and `duration_ms`.
+- `tool_calls` — each tool invocation with `tool` name (`lookup`, `recall`, `learn`, `expand`), `input`, `output` (if `output: true`), `duration_ms`, `started_at_ms` (Unix epoch milliseconds), and `iteration` number. Tools called in the same turn run in parallel and share a start time.
+- `llm_calls` — each LLM call with `scope` (e.g., `"agent_1"`, `"final"`), `duration_ms` and `started_at_ms`. LLM calls are not one per iteration (decision-model checks and the closing answer are calls too), so sort both lists by `started_at_ms` to see the loop in the order it ran.
 
 ## When Reflect Fails
 
 Reflect answers from evidence it gathered, so a run that could not gather it does not answer at all — it fails with a **500**, rather than returning a confident reply built on nothing:
 
 - **A retrieval tool raised.** The database, the embedder or the reranker was unavailable. One failure in a batch fails the run: an answer written around a tool that never returned is indistinguishable from one over a bank that genuinely holds nothing on the topic, and callers store it as a real answer.
-- **The model produced no answer.** The `done` call arrived empty, or the final synthesis returned nothing.
-- **The model or transport cannot drive tool calls.** Reflect is driven entirely by structured tool calls; a transport that silently drops the tool definitions fails loudly so you can switch to a tool-calling-capable model.
+- **The model produced no answer.** The `done` call arrived empty twice (an empty one is sent back once, saying the answer is missing), or the final synthesis returned nothing.
+- **The model cannot follow the response schema.** Every reflect turn is a call the model makes as a reply to a JSON schema — "one of these functions, with its arguments", or a named function on the forced searches; native tool calling is not used, on any provider. A model that answers with a native tool call anyway (gpt-oss does, with empty text) has that call read as its reply and checked the same way. Without a decision model, a model with enough evidence says so with `answer_ready` and is then asked for the answer, so it is written once. A reply that is not a call (no function named, or its arguments not where the function's parameters go) is sent back once with the exact mistake; a model that still gets it wrong, or whose replies never parse as a call, fails loudly so you can switch to a stronger one.
 - **The provider kept failing.** A non-context-overflow LLM error is retried once inside the loop and then given up on.
 
 A **successful retrieval that returns nothing is not a failure**: the bank genuinely has nothing on the topic, and reflect says so in its answer.

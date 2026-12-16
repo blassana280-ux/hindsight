@@ -14,15 +14,18 @@ Supports multi-tenant schema isolation via ALTER SESSION SET CURRENT_SCHEMA.
 """
 
 import datetime
+import functools
 import inspect
+import itertools
 import json
 import logging
 import re
 import uuid as _uuid_mod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, NamedTuple, cast
 
+from ...schema_context import get_current_schema
 from .pool_instrumentation import PoolStats, acquire_conn
 
 
@@ -48,7 +51,8 @@ class RewriteResult(NamedTuple):
 
     query: str
     ignore_dup: bool
-    returning_cols: list[str] | None
+    # A tuple: results are cached and shared between callers.
+    returning_cols: tuple[str, ...] | None
 
 
 # ---------------------------------------------------------------------------
@@ -80,12 +84,20 @@ _NOT_ALL_RE = re.compile(r"!=\s*ALL\s*\(\s*:(\d+)\s*\)", re.IGNORECASE)
 # LIKE ANY / NOT LIKE ALL — capture the column name before the operator
 _LIKE_ANY_RE = re.compile(r"(\w+)\s+LIKE\s+ANY\s*\(\s*:(\d+)\s*\)", re.IGNORECASE)
 _NOT_LIKE_ALL_RE = re.compile(r"(\w+)\s+NOT\s+LIKE\s+ALL\s*\(\s*:(\d+)\s*\)", re.IGNORECASE)
+# array_position(:N, col) — PostgreSQL idiom for "keep the input list order"
+_ARRAY_POSITION_RE = re.compile(r"\barray_position\s*\(\s*:(\d+)\s*,\s*([\w.]+)\s*\)", re.IGNORECASE)
 
 _JSON_ARROW_TEXT_RE = re.compile(r'("?\w+"?)\s*->>\s*\'(\w+)\'')  # handles both col and "col"
 # Reserved-word columns ("trigger") are already quoted by the time this runs, so the
 # column group must accept the quoted form too — same shape as the arrow regex above.
 _JSON_HAS_KEY_RE = re.compile(r"(\"?\w+\"?)\s*\?\s*'(\w+)'")
 _JSONB_CONTAINS_RE = re.compile(r"(\w+)\s*@>\s*:(\d+)")
+_RESULT_METADATA_CONTAINS_RE = re.compile(r"((?:\w+\.)?result_metadata)\s*@>\s*:(\d+)", re.IGNORECASE)
+
+# Oracle caps an IN list at 1000 expressions (ORA-01795); IN lists up to that
+# size are padded to one of these, so a query has at most 11 distinct SQL texts.
+ORACLE_IN_LIST_LIMIT = 1000
+_ORACLE_IN_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, ORACLE_IN_LIST_LIMIT)
 
 # ---------------------------------------------------------------------------
 # Argument conversion helpers
@@ -139,6 +151,24 @@ def _needs_clob_bind(val: Any) -> bool:
     if not isinstance(val, str) or not val:
         return False
     return val[0] in ("{", "[") or (len(val) > 1000 and len(val.encode()) > 4000)
+
+
+def _needs_clob_lob(val: Any) -> bool:
+    """Text past 32 767 bytes: bind as a real CLOB.
+
+    A CLOB input size covers 4 000-32 767 bytes, but past that the thin driver still
+    sends the string as LONG and ``MERGE ... USING (SELECT :N AS col FROM DUAL)``
+    fails with ORA-01461 (a long ``documents.original_text``).
+    """
+    return isinstance(val, str) and len(val) > 8191 and len(val.encode()) > 32767
+
+
+def _needs_blob_bind(val: Any) -> bool:
+    """Bytes past RAW's 2000-byte SQL limit (a file in ``file_storage``): bind as BLOB.
+
+    UUIDs (16 bytes, RAW(16)) stay RAW.
+    """
+    return isinstance(val, (bytes, bytearray)) and len(val) > 2000
 
 
 def _convert_args_list(args_list: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
@@ -319,6 +349,11 @@ def _rewrite_upsert_to_merge(query: str) -> str | None:
     return merge_query
 
 
+# The rewrite is a pure function of the query text and the same few hundred query
+# shapes repeat, so caching it skips re-running ~60 regexes on every statement.
+# Table names carry the tenant schema, so each tenant adds its own copy of every
+# shape: the cap leaves room for a few dozen tenants before entries start evicting.
+@functools.lru_cache(maxsize=8192)
 def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
     """Rewrite PostgreSQL-style SQL to Oracle-compatible SQL.
 
@@ -327,10 +362,19 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
     - returning_cols: column names from RETURNING clause (None if no RETURNING)
     """
     ignore_dup = False
-    returning_cols: list[str] | None = None
+    returning_cols: tuple[str, ...] | None = None
 
     # $N → :N
     query = _PG_PARAM_RE.sub(r":\1", query)
+
+    # LEFT(expr, n) does not exist in Oracle (ORA-00904). DBMS_LOB.SUBSTR takes
+    # VARCHAR2 and CLOB alike and returns VARCHAR2, so snippets stay plain strings.
+    query = re.sub(
+        r"\bLEFT\s*\(\s*([\w.]+)\s*,\s*(\d+|:\w+)\s*\)",
+        r"DBMS_LOB.SUBSTR(\1, \2, 1)",
+        query,
+        flags=re.IGNORECASE,
+    )
 
     # JSONB merge operator: col || :N::jsonb → JSON_MERGEPATCH(col, :N RETURNING CLOB)
     # Must happen BEFORE cast strip so we can detect ::jsonb
@@ -407,6 +451,9 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
     if re.match(r"\s*SET\s+SESSION\s+CHARACTERISTICS\b", query, re.IGNORECASE):
         return RewriteResult("SELECT 1 FROM DUAL", False, None)
 
+    # NOW() AT TIME ZONE 'UTC' → SYS_EXTRACT_UTC(SYSTIMESTAMP): the literal translation is a
+    # named-region TIMESTAMP WITH TIME ZONE, which the thin driver cannot decode (DPY-3022).
+    query = re.sub(r"\bNOW\(\)\s+AT\s+TIME\s+ZONE\s+'UTC'", "SYS_EXTRACT_UTC(SYSTIMESTAMP)", query, flags=re.IGNORECASE)
     # NOW() → SYSTIMESTAMP
     query = re.sub(r"\bNOW\(\)", "SYSTIMESTAMP", query, flags=re.IGNORECASE)
     # gen_random_uuid() → SYS_GUID()
@@ -438,7 +485,11 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
         fmt = _DATE_TRUNC_MAP.get(interval, "DD")
         return f"TRUNC(CAST({expr} AS DATE), '{fmt}')"
 
-    query = re.sub(r"date_trunc\(\s*'(\w+)'\s*,\s*(.+?)\s*\)", _rewrite_date_trunc, query, flags=re.IGNORECASE)
+    # One level of nested parentheses, so an event-time bucket's
+    # `COALESCE(mentioned_at, created_at) AT TIME ZONE 'UTC'` is taken whole.
+    query = re.sub(
+        r"date_trunc\(\s*'(\w+)'\s*,\s*((?:[^()]|\([^()]*\))+?)\s*\)", _rewrite_date_trunc, query, flags=re.IGNORECASE
+    )
 
     # interval 'N units' → NUMTODSINTERVAL(N, 'UNIT')
     # Handles PG interval literals like interval '7 days', interval '1 hour', etc.
@@ -466,6 +517,18 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
     # JSON operators
     query = _JSON_ARROW_TEXT_RE.sub(r"JSON_VALUE(\1, '$.\2')", query)
     query = _JSON_HAS_KEY_RE.sub(r"JSON_EXISTS(\1, '$.\2')", query)
+    # result_metadata::jsonb @> :N — every call site binds a single-key
+    # {"parent_operation_id": <uuid>} document to find an operation's
+    # siblings/children (poller rollup, orphan reconciliation, operation
+    # detail and retry). Oracle has no bound-document containment, so
+    # single-key containment becomes a JSON_VALUE comparison on both sides.
+    # Runs BEFORE the generic rewrite below: that one emits
+    # JSON_EXISTS(col, '$' PASSING :N AS cond), which declares a bind variable
+    # the '$' path never references — Oracle evaluates it to false for every
+    # row, so a batch_retain parent never found its children and stayed pending.
+    query = _RESULT_METADATA_CONTAINS_RE.sub(
+        r"JSON_VALUE(\1, '$.parent_operation_id') = JSON_VALUE(:\2, '$.parent_operation_id')", query
+    )
     query = _JSONB_CONTAINS_RE.sub(r"JSON_EXISTS(\1, '$' PASSING :\2 AS cond)", query)
 
     # pgvector distance operator: col <=> :N → VECTOR_DISTANCE(col, :N, COSINE)
@@ -565,6 +628,19 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
 
     query = re.sub(r"(\w+)\s*&&\s*(:\w+)", _rewrite_array_overlap, query)
 
+    # PG array contained-by: tags <@ :N → Oracle: no element of col is missing from param.
+    # The exact tag match emits it as `tags @> :N AND tags <@ :N` (#6585).
+    def _rewrite_array_contained_by(m):
+        col = m.group(1)
+        param = m.group(2)
+        return (
+            f"NOT EXISTS (SELECT 1 FROM JSON_TABLE({col}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) c "
+            f"WHERE NOT EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) p "
+            f"WHERE p.val = c.val))"
+        )
+
+    query = re.sub(r"(\w+)\s*<@\s*(:\w+)", _rewrite_array_contained_by, query)
+
     # PG array containment: tags @> :N → Oracle: all elements from param exist in col
     # (Override the JSONB contains regex which doesn't work for array containment)
     # Already handled by _JSONB_CONTAINS_RE above, but that generates wrong SQL for arrays.
@@ -606,6 +682,11 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
 
     # col NOT LIKE ALL(:N) → (col NOT LIKE :p0 AND col NOT LIKE :p1 AND ...)
     query = _NOT_LIKE_ALL_RE.sub(r"\1 /*NOT_LIKE_ALL:\2:\1*/", query)
+
+    # array_position(:N, col) → CASE col WHEN :v0 THEN 1 ... END (expanded with the list).
+    # Oracle has no array_position; left as is, the list bind arrives as a JSON string and
+    # fails with ORA-00932 (CHAR vs JSON).
+    query = _ARRAY_POSITION_RE.sub(r"/*ARRAY_POSITION:\1:\2*/", query)
 
     # CTE AS MATERIALIZED (...) → AS (...) — Oracle doesn't support MATERIALIZED CTE hint
     query = re.sub(r"\bAS\s+MATERIALIZED\s*\(", "AS (", query, flags=re.IGNORECASE)
@@ -650,7 +731,7 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
         m = _RETURNING_RE.search(query)
         if m:
             ret_cols_str = m.group(1).strip()
-            returning_cols = [c.strip() for c in ret_cols_str.split(",") if c.strip()]
+            returning_cols = tuple(c.strip() for c in ret_cols_str.split(",") if c.strip())
             into_vars = ", ".join(f":ret_{i}" for i in range(len(returning_cols)))
             query = query[: m.start()] + f"RETURNING {ret_cols_str} INTO {into_vars}" + query[m.end() :]
 
@@ -738,12 +819,18 @@ class OracleConnection(DatabaseConnection):
         return "oracle"
 
     def __init__(self, conn: Any) -> None:
+        super().__init__()
         self._conn = conn
+
+    def _commit_is_ahead(self) -> bool:
+        # oracledb runs every statement in a transaction the backend commits when
+        # the acquire()/transaction() block that made this wrapper closes.
+        return True
 
     # -- helpers ----------------------------------------------------------
 
     def _make_bind_params(
-        self, cursor: Any, args: tuple[Any, ...], returning_cols: list[str] | None
+        self, cursor: Any, args: tuple[Any, ...], returning_cols: tuple[str, ...] | None
     ) -> dict[str, Any] | None:
         """Build bind params as a dict (named binding).
 
@@ -769,6 +856,7 @@ class OracleConnection(DatabaseConnection):
         if returning_cols is not None:
             # Column names that are known to be numeric
             _NUMERIC_COLS = {
+                "consolidation_outage_failures",
                 "max_tokens",
                 "priority",
                 "proof_count",
@@ -796,6 +884,27 @@ class OracleConnection(DatabaseConnection):
                     params[f"ret_{i}"] = cursor.var(oracledb.DB_TYPE_VARCHAR, arraysize=1)
 
         return params
+
+    async def _bind_large_values_as_lobs(self, params: dict[str, Any] | None) -> None:
+        """Bind bytes past RAW's 2000-byte limit as a BLOB and text past 32 767 bytes as a CLOB.
+
+        The thin driver binds bytes as RAW and does not honour a DB_TYPE_BLOB input size
+        for them, so storing a file past that size fails with ORA-01461 ("can bind a LONG
+        value only for insert into a LONG column"); the same happens to text past 32 767 bytes despite a
+        DB_TYPE_CLOB input size. A temporary LOB holding the value binds as a real LOB.
+        """
+        if not params:
+            return
+        oracledb = _import_oracledb()
+        for key, val in params.items():
+            if _needs_blob_bind(val):
+                lob = await self._conn.createlob(oracledb.DB_TYPE_BLOB)
+                await lob.write(bytes(val))
+                params[key] = lob
+            elif _needs_clob_lob(val):
+                lob = await self._conn.createlob(oracledb.DB_TYPE_CLOB)
+                await lob.write(val)
+                params[key] = lob
 
     @staticmethod
     def _apply_clob_input_sizes(cursor: Any, query: str, params: dict[str, Any] | None) -> None:
@@ -842,8 +951,6 @@ class OracleConnection(DatabaseConnection):
         if sizes:
             cursor.setinputsizes(**sizes)
 
-    _expand_counter = 0
-
     @staticmethod
     def _resolve_list_param(params: dict[str, Any], key: str) -> list | None:
         """Resolve a parameter that may be a list or a JSON-encoded list string."""
@@ -872,7 +979,10 @@ class OracleConnection(DatabaseConnection):
         Converts: col /*NOT_LIKE_ALL:1:col*/ with params["1"] = [a, b]
         Into:     (col NOT LIKE :nlk_0 AND col NOT LIKE :nlk_1)
 
-        Uses a unique prefix to avoid name collisions with other bind vars.
+        Bind names are numbered per query (``any0_*``, ``any1_*``...), not by a global
+        counter, and an IN list of up to 1000 items is padded with its last item to
+        the next power of two. Both keep the SQL text the same across calls, so
+        Oracle reuses the parsed cursor instead of hard-parsing a new one each time.
         The original param is kept (for other references to :N in the query).
         """
         if params is None or "/*" not in query:
@@ -880,6 +990,7 @@ class OracleConnection(DatabaseConnection):
 
         expand_re = re.compile(r"/\*EXPAND:(\d+)\*/")
         keys_to_remove: set[str] = set()
+        slots = {"any": itertools.count(), "lk": itertools.count(), "nlk": itertools.count(), "ap": itertools.count()}
 
         def _replace(m):
             param_key = m.group(1)
@@ -904,8 +1015,11 @@ class OracleConnection(DatabaseConnection):
                 return f":{param_key}"
             if len(val) == 0:
                 return "NULL"
-            OracleConnection._expand_counter += 1
-            prefix = f"any{OracleConnection._expand_counter}"
+            prefix = f"any{next(slots['any'])}"
+            if len(val) <= ORACLE_IN_LIST_LIMIT:
+                # Repeating an item leaves IN / NOT IN semantics unchanged.
+                bucket = next(b for b in _ORACLE_IN_BUCKETS if b >= len(val))
+                val = list(val) + [val[-1]] * (bucket - len(val))
             expanded_keys = []
             for i, item in enumerate(val):
                 k = f"{prefix}_{i}"
@@ -926,8 +1040,7 @@ class OracleConnection(DatabaseConnection):
             val = OracleConnection._resolve_list_param(params, param_key)
             if val is None or len(val) == 0:
                 return "1=0"  # no patterns → no match
-            OracleConnection._expand_counter += 1
-            prefix = f"lk{OracleConnection._expand_counter}"
+            prefix = f"lk{next(slots['lk'])}"
             clauses = []
             for i, item in enumerate(val):
                 k = f"{prefix}_{i}"
@@ -948,8 +1061,7 @@ class OracleConnection(DatabaseConnection):
             val = OracleConnection._resolve_list_param(params, param_key)
             if val is None or len(val) == 0:
                 return "1=1"  # no patterns → everything matches
-            OracleConnection._expand_counter += 1
-            prefix = f"nlk{OracleConnection._expand_counter}"
+            prefix = f"nlk{next(slots['nlk'])}"
             clauses = []
             for i, item in enumerate(val):
                 k = f"{prefix}_{i}"
@@ -960,6 +1072,31 @@ class OracleConnection(DatabaseConnection):
 
         query = not_like_all_re.sub(_replace_not_like_all, query)
 
+        # Expand ARRAY_POSITION: /*ARRAY_POSITION:N:col*/ → CASE col WHEN :ap_0 THEN 1 ... END
+        # (1-based like PostgreSQL; rows not in the list get NULL, which sorts last in ASC).
+        array_position_re = re.compile(r"/\*ARRAY_POSITION:(\d+):([\w.]+)\*/")
+
+        def _replace_array_position(m):
+            param_key = m.group(1)
+            col = m.group(2)
+            from_json = isinstance(params.get(param_key), str)
+            val = OracleConnection._resolve_list_param(params, param_key)
+            if not val:
+                return "NULL"
+            prefix = f"ap{next(slots['ap'])}"
+            whens = []
+            for i, item in enumerate(val):
+                # Same UUID handling as /*EXPAND*/: JSON-serialized UUIDs bind as RAW(16).
+                if from_json and isinstance(item, str) and _UUID_STR_RE.match(item):
+                    item = _uuid_mod.UUID(item).bytes
+                k = f"{prefix}_{i}"
+                params[k] = item
+                whens.append(f"WHEN :{k} THEN {i + 1}")
+            keys_to_remove.add(param_key)
+            return f"CASE {col} {' '.join(whens)} END"
+
+        query = array_position_re.sub(_replace_array_position, query)
+
         # Remove original list params that were expanded — their placeholder
         # (:N) no longer exists in the query, and leaving them causes DPY-4008.
         # Only remove if the key's placeholder is truly gone from the query.
@@ -969,7 +1106,9 @@ class OracleConnection(DatabaseConnection):
 
         return query, params
 
-    async def _read_returning_values(self, returning_cols: list[str], params: dict[str, Any]) -> dict[str, Any] | None:
+    async def _read_returning_values(
+        self, returning_cols: tuple[str, ...], params: dict[str, Any]
+    ) -> dict[str, Any] | None:
         """Read values from RETURNING INTO output variables after execute."""
         row: dict[str, Any] = {}
         for i, col in enumerate(returning_cols):
@@ -1058,6 +1197,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
                 try:
@@ -1097,6 +1237,7 @@ class OracleConnection(DatabaseConnection):
                 # Row-by-row with individual dup suppression
                 for row in converted:
                     params = {str(i + 1): v for i, v in enumerate(row)}
+                    await self._bind_large_values_as_lobs(params)
                     self._apply_clob_input_sizes(cursor, query, params)
                     try:
                         await cursor.execute(query, params)
@@ -1104,7 +1245,10 @@ class OracleConnection(DatabaseConnection):
                         if "ORA-00001" not in str(e):
                             raise
             else:
-                # Convert tuples to dicts for named binding (:1, :2, ...)
+                # Convert tuples to dicts for named binding (:1, :2, ...). No temporary
+                # LOBs here: the batched callers are plain INSERT ... VALUES (chunks,
+                # attachments, links), where a CLOB input size binds long text fine —
+                # ORA-01461 only hits a bind in a select list such as MERGE ... USING.
                 converted_dicts = [{str(i + 1): v for i, v in enumerate(row)} for row in converted]
                 # The driver types each column from the first row, so a column holding
                 # any CLOB-sized value must be declared CLOB for the whole batch.
@@ -1118,6 +1262,49 @@ class OracleConnection(DatabaseConnection):
                     raise
         finally:
             cursor.close()
+
+    async def executemany_filtered(
+        self,
+        query: str,
+        args: list[tuple[Any, ...]],
+        *,
+        is_ignored_error: Callable[[Any], bool],
+    ) -> None:
+        """Run ``executemany(..., batcherrors=True)`` inside a savepoint.
+
+        Tolerated per-row errors (duplicates when ``ON CONFLICT DO NOTHING`` is
+        rewritten, or errors matched by *is_ignored_error*) are dropped per row;
+        any unexpected error rolls back the savepoint and raises
+        ``oracledb.DatabaseError``.
+        """
+        if not args:
+            return
+        query, ignore_dup, _ = _rewrite_pg_to_oracle(query)
+        converted = _convert_args_list(args)
+        converted_dicts = [{str(i + 1): v for i, v in enumerate(row)} for row in converted]
+        oracledb = _import_oracledb()
+        async with self.transaction():
+            cursor = self._conn.cursor()
+            try:
+                clob_keys = {k for row in converted_dicts for k, v in row.items() if _needs_clob_bind(v)}
+                if clob_keys:
+                    cursor.setinputsizes(**dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB))
+                await cursor.executemany(query, converted_dicts, batcherrors=True)
+                for err in cursor.getbatcherrors():
+                    if (ignore_dup and getattr(err, "code", None) == 1) or is_ignored_error(err):
+                        continue
+                    logger.error(
+                        "Oracle batch error at offset %s. Query: %s\nError: %s",
+                        getattr(err, "offset", "?"),
+                        query[:500],
+                        getattr(err, "message", err),
+                    )
+                    exc = oracledb.DatabaseError(err)
+                    exc.code = getattr(err, "code", None)
+                    exc.offset = getattr(err, "offset", None)
+                    raise exc
+            finally:
+                cursor.close()
 
     async def bulk_insert_from_arrays(
         self,
@@ -1160,6 +1347,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
                 try:
@@ -1201,6 +1389,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
                 try:
@@ -1242,6 +1431,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
                 try:
@@ -1391,9 +1581,6 @@ class OracleBackend(DatabaseBackend):
         of PostgreSQL's SET search_path — fq_table() returns bare table names
         for Oracle, relying on this session-level setting for isolation.
         """
-        # Lazy import to avoid circular dependency (memory_engine → db → memory_engine).
-        from ..memory_engine import get_current_schema
-
         schema = get_current_schema()
         cursor = conn.cursor()
         try:
@@ -1432,7 +1619,9 @@ class OracleBackend(DatabaseBackend):
         )
         try:
             await self._set_session_schema(conn)
-            yield OracleConnection(conn)
+            wrapper = OracleConnection(conn)
+            yield wrapper
+            await wrapper._run_before_commit()
             # Auto-commit on clean exit (asyncpg uses autocommit by default;
             # oracledb does not, so we must commit explicitly)
             await conn.commit()
@@ -1450,7 +1639,9 @@ class OracleBackend(DatabaseBackend):
         )
         try:
             await self._set_session_schema(conn)
-            yield OracleConnection(conn)
+            wrapper = OracleConnection(conn)
+            yield wrapper
+            await wrapper._run_before_commit()
             await conn.commit()
         except Exception:
             await conn.rollback()

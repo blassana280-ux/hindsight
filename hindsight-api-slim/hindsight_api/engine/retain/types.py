@@ -136,6 +136,9 @@ class RetainContentDict(TypedDict, total=False):
             is already stored (optional, default False). Internal — set by
             ``reprocess_document``, not accepted on the public retain API. See
             ``retain_batch`` for the two skips it suppresses.
+        append_operation_id: The queued operation an ``append`` item was submitted as
+            (optional). Internal — set by the worker's task handler, so that the operation
+            running again does not append the same text twice (#7444).
     """
 
     content: str  # Required
@@ -151,6 +154,7 @@ class RetainContentDict(TypedDict, total=False):
     )  # Observation scopes for consolidation
     update_mode: Literal["replace", "append"]
     force_reextract: bool
+    append_operation_id: str
 
 
 @dataclass
@@ -190,6 +194,20 @@ class RetainContent:
     observation_scopes: Literal["per_tag", "combined", "all_combinations", "shared"] | list[list[str]] | None = (
         None  # Observation scopes
     )
+    #: True when the caller sent no timestamp and ``event_date`` is the retain's "now". A full
+    #: re-extraction may then reuse the date the same text was first retained on (#6783).
+    event_date_defaulted: bool = False
+    #: The neighbouring chunks of the same document, shown to extraction as read-only context
+    #: so a reply can be read against the message it answers (#6645). Set per chunk by the
+    #: streaming and delta paths; trimmed to ``retain_chunk_context_tokens`` at prompt time.
+    context_before: str = ""
+    context_after: str = ""
+    #: Where this item sits in its document when it is one chunk already cut from a longer
+    #: one, so extraction labels it "Chunk: 3/5" rather than "1/1" (#7305). None for an item
+    #: that is a whole document: extraction then numbers the chunks it cuts itself. The count is
+    #: None for a chunk of an oversized document's later slice, which does not know the total.
+    document_chunk_index: int | None = None
+    document_chunk_count: int | None = None
 
     def __post_init__(self) -> None:
         # Drop null-valued metadata keys (issue #3209): the retain API accepts

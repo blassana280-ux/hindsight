@@ -1110,7 +1110,7 @@ class _RRFReranker:
     async def ensure_initialized(self) -> None:
         pass
 
-    async def rerank(self, query: str, candidates: list["MergedCandidate"]) -> "RerankResult":
+    async def rerank(self, query: str, candidates: list["MergedCandidate"], **_kwargs: object) -> "RerankResult":
         from hindsight_api.engine.search.reranking import RerankResult
         from hindsight_api.engine.search.types import ScoredResult
 
@@ -1245,7 +1245,7 @@ async def cmd_benchmark(
         request_context = RequestContext()
 
         async def recall_one() -> float:
-            from hindsight_api.engine.memory_engine import Budget
+            from hindsight_api.engine.response_models import Budget
 
             t0 = time.perf_counter()
             result = await engine.recall_async(
